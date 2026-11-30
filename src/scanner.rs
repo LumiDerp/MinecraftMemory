@@ -1410,17 +1410,14 @@ fn find_chest_loot_hits_in_chunk(chunk_idx: usize, _chunk_addr: usize, buf: &[u8
     out
 }
 
-fn try_eval_blockbox_at<F>(
+fn try_eval_blockbox_at(
     chunk_addr: usize,
     buf: &[u8],
     hdr_off: usize,
-    read_slice: &F,
     expected_klass: Option<u32>,
     seen_bb_keys: &mut HashSet<(u32, [i32; 6])>,
     out: &mut Vec<RawBlockBox>,
-) where
-    F: Fn(usize, usize) -> Option<Vec<u8>> + Sync,
-{
+) {
     let Some((klass, vals)) = read_hotspot_blockbox(buf, hdr_off) else {
         return;
     };
@@ -1449,25 +1446,8 @@ fn try_eval_blockbox_at<F>(
         return;
     }
 
-    let bb_addr = chunk_addr + hdr_off;
-    let (sub_base, sub_buf) =
-        get_sub_window(chunk_addr, buf, read_slice, bb_addr, STRUCTURE_OOP_RADIUS);
-    if sub_buf.is_empty() {
-        return;
-    }
-
-    let bb_rel = bb_addr.saturating_sub(sub_base);
-    let inl_start = bb_rel.saturating_sub(STRUCTURE_INLINE_RADIUS);
-    let inl_end = (bb_rel + STRUCTURE_INLINE_RADIUS).min(sub_buf.len());
-    let inline_hits =
-        match_structure_hits_in_bytes(&sub_buf[inl_start..inl_end], bb_rel - inl_start);
-
-    let core_start = bb_rel.saturating_sub(STRUCTURE_CORE_RADIUS);
-    let core_end = (bb_rel + STRUCTURE_CORE_RADIUS).min(sub_buf.len());
-    let is_village_core = has_village_core_marker(&sub_buf[core_start..core_end]);
-
     out.push(RawBlockBox {
-        bb_addr,
+        bb_addr: chunk_addr + hdr_off,
         min_x,
         min_y,
         min_z,
@@ -1475,26 +1455,63 @@ fn try_eval_blockbox_at<F>(
         max_y,
         max_z,
         klass_ptr: klass,
-        is_village_core,
-        inline_hits,
-        oop_buf_base: sub_base,
-        oop_buf: sub_buf,
+        is_village_core: false,
+        inline_hits: Vec::new(),
+        oop_buf_base: 0,
+        oop_buf: Vec::new(),
     });
 }
 
-fn scan_chunk_single_pass<F>(
+fn populate_blockbox_metadata<F>(
+    boxes: &mut Vec<RawBlockBox>,
+    chunks: &[(usize, Vec<u8>)],
+    chunk_starts: &[usize],
+    read_slice: &F,
+) where
+    F: Fn(usize, usize) -> Option<Vec<u8>> + Sync,
+{
+    boxes.par_iter_mut().for_each(|rb| {
+        let c_pos = chunk_starts.partition_point(|&s| s <= rb.bb_addr);
+        let (sub_base, sub_buf) = if c_pos > 0 {
+            let (c_addr, ref buf) = chunks[c_pos - 1];
+            if rb.bb_addr >= c_addr && rb.bb_addr < c_addr + buf.len() {
+                get_sub_window(c_addr, buf, read_slice, rb.bb_addr, STRUCTURE_OOP_RADIUS)
+            } else {
+                let win_start = rb.bb_addr.saturating_sub(STRUCTURE_OOP_RADIUS);
+                let win = read_slice(win_start, STRUCTURE_OOP_RADIUS * 2).unwrap_or_default();
+                (win_start, win)
+            }
+        } else {
+            let win_start = rb.bb_addr.saturating_sub(STRUCTURE_OOP_RADIUS);
+            let win = read_slice(win_start, STRUCTURE_OOP_RADIUS * 2).unwrap_or_default();
+            (win_start, win)
+        };
+        if sub_buf.is_empty() {
+            return;
+        }
+        let bb_rel = rb.bb_addr.saturating_sub(sub_base);
+        let inl_start = bb_rel.saturating_sub(STRUCTURE_INLINE_RADIUS);
+        let inl_end = (bb_rel + STRUCTURE_INLINE_RADIUS).min(sub_buf.len());
+        rb.inline_hits =
+            match_structure_hits_in_bytes(&sub_buf[inl_start..inl_end], bb_rel - inl_start);
+        let core_start = bb_rel.saturating_sub(STRUCTURE_CORE_RADIUS);
+        let core_end = (bb_rel + STRUCTURE_CORE_RADIUS).min(sub_buf.len());
+        rb.is_village_core = has_village_core_marker(&sub_buf[core_start..core_end]);
+        rb.oop_buf_base = sub_base;
+        rb.oop_buf = sub_buf;
+    });
+    boxes.retain(|rb| !rb.oop_buf.is_empty());
+}
+
+fn scan_chunk_single_pass(
     chunk_idx: usize,
     chunk_addr: usize,
     buf: &[u8],
-    read_slice: &F,
     need_player_scan: bool,
     cached_box_klass: Option<u32>,
     cached_bb_klass: Option<u32>,
     cached_bp_klass: Option<u32>,
-) -> ChunkScanResult
-where
-    F: Fn(usize, usize) -> Option<Vec<u8>> + Sync,
-{
+) -> ChunkScanResult {
     let mut player_boxes: Vec<PlayerBoxCand> = Vec::new();
     let mut seen_box_offs: HashSet<usize> = HashSet::new();
     let mut abilities_addrs: Vec<usize> = Vec::new();
@@ -1554,7 +1571,6 @@ where
                     chunk_addr,
                     buf,
                     hdr_off,
-                    read_slice,
                     Some(bbk),
                     &mut seen_bb_keys,
                     &mut raw_blockboxes,
@@ -1577,8 +1593,22 @@ where
     let need_uncached_bp = cached_bp_klass.is_none();
 
     if need_uncached_box || need_uncached_bb || need_uncached_bp {
-        for mark_pat in &MARK_LITERALS {
-            for hdr_off in memmem::find_iter(buf, mark_pat) {
+        // Single 8-byte-aligned pass matching all 5 HotSpot mark literals (0x01, 0x09, 0x11, 0x19, 0x05)
+        // instead of 5 separate full-chunk memmem scans.
+        let mut hdr_off = (8 - (chunk_addr & 7)) & 7;
+        let limit = buf.len().saturating_sub(12);
+        while hdr_off <= limit {
+            let mark = u64::from_le_bytes([
+                buf[hdr_off],
+                buf[hdr_off + 1],
+                buf[hdr_off + 2],
+                buf[hdr_off + 3],
+                buf[hdr_off + 4],
+                buf[hdr_off + 5],
+                buf[hdr_off + 6],
+                buf[hdr_off + 7],
+            ]);
+            if matches!(mark, 1 | 9 | 17 | 25 | 5) {
                 if need_uncached_box {
                     try_eval_player_box(
                         chunk_addr,
@@ -1593,7 +1623,6 @@ where
                         chunk_addr,
                         buf,
                         hdr_off,
-                        read_slice,
                         None,
                         &mut seen_bb_keys,
                         &mut raw_blockboxes,
@@ -1603,6 +1632,7 @@ where
                     try_eval_bp(hdr_off, None, &mut raw_blockpos, &mut seen_bp_offs);
                 }
             }
+            hdr_off += 8;
         }
     }
 
@@ -1655,14 +1685,10 @@ fn extract_all_blockpos_by_klass(
         .collect()
 }
 
-fn extract_all_blockboxes_by_klass<F>(
+fn extract_all_blockboxes_by_klass(
     chunks: &[(usize, Vec<u8>)],
-    read_slice: &F,
     bb_klass: u32,
-) -> Vec<RawBlockBox>
-where
-    F: Fn(usize, usize) -> Option<Vec<u8>> + Sync,
-{
+) -> Vec<RawBlockBox> {
     let needle = bb_klass.to_le_bytes();
     let mut boxes: Vec<RawBlockBox> = chunks
         .par_iter()
@@ -1675,7 +1701,6 @@ where
                         *c_addr,
                         buf,
                         hdr_off,
-                        read_slice,
                         Some(bb_klass),
                         &mut seen,
                         &mut out,
@@ -1737,29 +1762,6 @@ where
 {
     if cands.is_empty() {
         return None;
-    }
-
-    // Check ±16,384 B local window around each PlayerBoxCand for matching Vec3d
-    let mut vec3d_matched: HashSet<usize> = HashSet::new();
-    for (idx, ci) in cands.iter().enumerate() {
-        if let Some((_wb, win)) = read_clamped_window(ci.box_obj_addr, 16_384, spans, cached_read) {
-            'vec_search: for mark_pat in &MARK_LITERALS {
-                for hdr_off in memmem::find_iter(&win, mark_pat) {
-                    if let Some((_klass, [vx, vy, vz])) = read_hotspot_vec3d(&win, hdr_off) {
-                        if vx.is_finite()
-                            && vy.is_finite()
-                            && vz.is_finite()
-                            && (vx - ci.x).abs() <= 1e-4
-                            && (vy - ci.y).abs() <= 1e-4
-                            && (vz - ci.z).abs() <= 1e-4
-                        {
-                            vec3d_matched.insert(idx);
-                            break 'vec_search;
-                        }
-                    }
-                }
-            }
-        }
     }
 
     let check_entity_pos_match = |obj_slice: &[u8], bx: f64, by: f64, bz: f64, cfg: CompressedOopConfig| -> bool {
@@ -1829,7 +1831,12 @@ where
     if !abilities_addrs.is_empty() {
         let mut cfgs: Vec<CompressedOopConfig> = Vec::new();
         let mut seen_cfgs: HashSet<(usize, u32)> = HashSet::new();
+        let mut seen_4mb_anchors: HashSet<usize> = HashSet::new();
         for ci in cands {
+            let bucket_4mb = ci.box_obj_addr & !((4 * 1024 * 1024) - 1);
+            if !seen_4mb_anchors.insert(bucket_4mb) {
+                continue;
+            }
             for cfg in direct_oop_configs_for_anchor(ci.box_obj_addr, spans) {
                 if seen_cfgs.insert((cfg.heap_base, cfg.shift)) {
                     cfgs.push(cfg);
@@ -1837,9 +1844,7 @@ where
             }
         }
 
-        let mut centers: Vec<usize> = Vec::with_capacity(abilities_addrs.len() + cands.len());
-        centers.extend(abilities_addrs.iter().copied());
-        centers.extend(cands.iter().map(|c| c.box_obj_addr));
+        let mut centers: Vec<usize> = abilities_addrs.iter().copied().collect();
         centers.sort_unstable();
         centers.dedup();
 
@@ -1923,82 +1928,114 @@ where
             }
         }
 
-        // Cross-region fallback if PlayerAbilities is in a different GC region (>64 KB away from PlayerEntity)
+        // Cross-region fallback if PlayerAbilities is in a different GC region (>64 KB away from PlayerEntity).
+        // Uses a single parallel pass over `chunks` with a 64K-bit L1-resident filter covering all (cfg, ab_oop)
+        // pairs simultaneously instead of scanning the heap separately for every cfg x needle.
         if live_entity_matched.is_empty() {
-            for &cfg in &cfgs {
-                let mut box_oop_to_idx: HashMap<u32, Vec<usize>> = HashMap::new();
-                for (idx, ci) in cands.iter().enumerate() {
-                    if let Some(o) = cfg.addr_to_oop(ci.box_obj_addr) {
-                        box_oop_to_idx.entry(o).or_default().push(idx);
+            let mut ab_map: HashMap<u32, Vec<usize>> = HashMap::new();
+            let mut filter_bits = [0u64; 1024];
+            #[inline(always)]
+            fn oop_hash16(v: u32) -> usize {
+                ((v ^ (v >> 16)) & 0xFFFF) as usize
+            }
+
+            for (cfg_idx, &cfg) in cfgs.iter().enumerate() {
+                for &ab_addr in abilities_addrs.iter().take(16) {
+                    if let Some(ab_oop) = cfg.addr_to_oop(ab_addr) {
+                        if ab_oop >= 0x0001_0000 {
+                            let h = oop_hash16(ab_oop);
+                            filter_bits[h >> 6] |= 1u64 << (h & 63);
+                            ab_map.entry(ab_oop).or_default().push(cfg_idx);
+                        }
                     }
                 }
-                let ab_needles: Vec<[u8; 4]> = abilities_addrs
-                    .iter()
-                    .filter_map(|&a| cfg.addr_to_oop(a).map(|o| o.to_le_bytes()))
-                    .take(16)
-                    .collect();
-                if box_oop_to_idx.is_empty() || ab_needles.is_empty() {
-                    continue;
+            }
+
+            if !ab_map.is_empty() {
+                let mut box_maps: Vec<HashMap<u32, Vec<usize>>> = vec![HashMap::new(); cfgs.len()];
+                for (cfg_idx, &cfg) in cfgs.iter().enumerate() {
+                    for (idx, ci) in cands.iter().enumerate() {
+                        if let Some(o) = cfg.addr_to_oop(ci.box_obj_addr) {
+                            box_maps[cfg_idx].entry(o).or_default().push(idx);
+                        }
+                    }
                 }
 
-                let found_hits: Vec<(usize, bool, usize)> = chunks
+                let found_hits: Vec<(usize, usize, bool, usize)> = chunks
                     .par_iter()
                     .flat_map(|(c_addr, buf)| {
                         let mut local = Vec::new();
                         let mut seen_hdrs: HashSet<usize> = HashSet::new();
-                        for needle in &ab_needles {
-                            for ref_off in memmem::find_iter(buf, needle) {
-                                let mut back = 12usize;
-                                while back <= 128 {
-                                    let Some(hdr_off) = ref_off.checked_sub(back) else {
-                                        break;
-                                    };
-                                    if let (Some(m), Some(k)) =
-                                        (read_u64_le(buf, hdr_off), read_u32_le(buf, hdr_off + 8))
-                                    {
-                                        if is_valid_hotspot_header_at(*c_addr + hdr_off, m, k) {
-                                            if seen_hdrs.insert(hdr_off) {
-                                                let end = (hdr_off + 512).min(buf.len());
-                                                let obj_slice = &buf[hdr_off..end];
-                                                let ent_addr = *c_addr + hdr_off;
-                                                let mut f_off = 12usize;
-                                                while f_off + 4 <= obj_slice.len() {
-                                                    if let Some(fv) = read_u32_le(obj_slice, f_off) {
-                                                        if let Some(idxs) = box_oop_to_idx.get(&fv) {
-                                                            for &idx in idxs {
-                                                                let ci = &cands[idx];
-                                                                let pos_match = check_entity_pos_match(
-                                                                    obj_slice, ci.x, ci.y, ci.z, cfg,
-                                                                );
-                                                                local.push((idx, pos_match, ent_addr));
+                        let mut off = 0usize;
+                        let limit = buf.len().saturating_sub(4);
+                        while off <= limit {
+                            let v = u32::from_le_bytes([buf[off], buf[off + 1], buf[off + 2], buf[off + 3]]);
+                            let h = oop_hash16(v);
+                            if (filter_bits[h >> 6] & (1u64 << (h & 63))) != 0 {
+                                if let Some(cfg_idxs) = ab_map.get(&v) {
+                                    let mut back = 12usize;
+                                    while back <= 128 {
+                                        let Some(hdr_off) = off.checked_sub(back) else {
+                                            break;
+                                        };
+                                        if let (Some(m), Some(k)) =
+                                            (read_u64_le(buf, hdr_off), read_u32_le(buf, hdr_off + 8))
+                                        {
+                                            if is_valid_hotspot_header_at(*c_addr + hdr_off, m, k) {
+                                                if seen_hdrs.insert(hdr_off) {
+                                                    let end = (hdr_off + 512).min(buf.len());
+                                                    let obj_slice = &buf[hdr_off..end];
+                                                    let ent_addr = *c_addr + hdr_off;
+                                                    for &cfg_idx in cfg_idxs {
+                                                        let bmap = &box_maps[cfg_idx];
+                                                        if bmap.is_empty() {
+                                                            continue;
+                                                        }
+                                                        let cfg = cfgs[cfg_idx];
+                                                        let mut f_off = 12usize;
+                                                        while f_off + 4 <= obj_slice.len() {
+                                                            if let Some(fv) = read_u32_le(obj_slice, f_off) {
+                                                                if let Some(idxs) = bmap.get(&fv) {
+                                                                    for &idx in idxs {
+                                                                        let ci = &cands[idx];
+                                                                        let pos_match = check_entity_pos_match(
+                                                                            obj_slice, ci.x, ci.y, ci.z, cfg,
+                                                                        );
+                                                                        local.push((cfg_idx, idx, pos_match, ent_addr));
+                                                                    }
+                                                                }
                                                             }
+                                                            f_off += 4;
                                                         }
                                                     }
-                                                    f_off += 4;
                                                 }
+                                                break;
                                             }
-                                            break;
                                         }
+                                        back += 4;
                                     }
-                                    back += 4;
                                 }
                             }
+                            off += 4;
                         }
                         local
                     })
                     .collect();
 
-                for (idx, pos_match, ent_addr) in found_hits {
-                    let entry = live_entity_matched
-                        .entry(idx)
-                        .or_insert((cfg, false, Vec::new()));
-                    entry.1 |= pos_match;
-                    if !entry.2.contains(&ent_addr) {
-                        entry.2.push(ent_addr);
+                let mut chosen_cfg_idx: Option<usize> = None;
+                for (cfg_idx, idx, pos_match, ent_addr) in found_hits {
+                    if chosen_cfg_idx.is_none() {
+                        chosen_cfg_idx = Some(cfg_idx);
                     }
-                }
-                if !live_entity_matched.is_empty() {
-                    break;
+                    if Some(cfg_idx) == chosen_cfg_idx {
+                        let entry = live_entity_matched
+                            .entry(idx)
+                            .or_insert((cfgs[cfg_idx], false, Vec::new()));
+                        entry.1 |= pos_match;
+                        if !entry.2.contains(&ent_addr) {
+                            entry.2.push(ent_addr);
+                        }
+                    }
                 }
             }
         }
@@ -2073,11 +2110,7 @@ where
         }
     }
 
-    let mut best_rank: Option<(bool, bool, u32, usize)> = None;
-    let mut best_cand: Option<&PlayerBoxCand> = None;
-    let mut best_cfg: Option<CompressedOopConfig> = None;
-    let mut best_ent_addrs: Vec<usize> = Vec::new();
-
+    let mut qualified_indices: Vec<(usize, bool)> = Vec::new();
     for (i, ci) in cands.iter().enumerate() {
         let has_twin = cands.iter().enumerate().any(|(j, cj)| {
             j != i
@@ -2085,14 +2118,48 @@ where
                 && ((ci.x - cj.x).powi(2) + (ci.y - cj.y).powi(2) + (ci.z - cj.z).powi(2)).sqrt()
                     <= 0.05
         });
-        let live_entry = live_entity_matched.get(&i);
-        let is_live_entity_ref = live_entry.is_some();
-        let entity_pos_match = live_entry.map_or(false, |(_, m, _)| *m);
-
+        let is_live_entity_ref = live_entity_matched.contains_key(&i);
         // Hard rejection of lone 0.6x1.8 Blaze / Zombie / Skeleton mob Boxes!
         if !has_twin && !is_live_entity_ref {
             continue;
         }
+        qualified_indices.push((i, has_twin));
+    }
+
+    // Only check ±16,384 B local window for Vec3d on qualified player/twin candidates
+    let mut vec3d_matched: HashSet<usize> = HashSet::new();
+    for &(idx, _) in &qualified_indices {
+        let ci = &cands[idx];
+        if let Some((_wb, win)) = read_clamped_window(ci.box_obj_addr, 16_384, spans, cached_read) {
+            'vec_search: for mark_pat in &MARK_LITERALS {
+                for hdr_off in memmem::find_iter(&win, mark_pat) {
+                    if let Some((_klass, [vx, vy, vz])) = read_hotspot_vec3d(&win, hdr_off) {
+                        if vx.is_finite()
+                            && vy.is_finite()
+                            && vz.is_finite()
+                            && (vx - ci.x).abs() <= 1e-4
+                            && (vy - ci.y).abs() <= 1e-4
+                            && (vz - ci.z).abs() <= 1e-4
+                        {
+                            vec3d_matched.insert(idx);
+                            break 'vec_search;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let mut best_rank: Option<(bool, bool, u32, usize)> = None;
+    let mut best_cand: Option<&PlayerBoxCand> = None;
+    let mut best_cfg: Option<CompressedOopConfig> = None;
+    let mut best_ent_addrs: Vec<usize> = Vec::new();
+
+    for &(i, has_twin) in &qualified_indices {
+        let ci = &cands[i];
+        let live_entry = live_entity_matched.get(&i);
+        let is_live_entity_ref = live_entry.is_some();
+        let entity_pos_match = live_entry.map_or(false, |(_, m, _)| *m);
 
         let score = (if is_live_entity_ref { 200 } else { 0 })
             + (if has_twin { 100 } else { 0 })
@@ -2854,6 +2921,9 @@ where
     F: Fn(usize, usize) -> Option<Vec<u8>>,
 {
     // Primary: PlayerEntity -> World -> RegistryKey<World> -> Identifier("minecraft", "overworld" | "the_nether" | "the_end")
+    // Note: ServerPlayerEntity also has `spawnPointDimension` (RegistryKey<World>) directly at depth 1->2,
+    // which is usually `overworld` even when the player is in The Nether. We therefore collect matches by
+    // BFS depth and always prefer depth 3 (`PlayerEntity -> World -> RegistryKey -> Identifier`).
     if !player_entity_addrs.is_empty() {
         let mut visited: HashSet<usize> = HashSet::new();
         let mut queue: Vec<(usize, usize)> = Vec::new();
@@ -2862,8 +2932,25 @@ where
                 queue.push((ea, 0));
             }
         }
+        let mut depth3_votes: [usize; 3] = [0, 0, 0]; // [Overworld, TheNether, TheEnd]
+        let mut shallow_votes: [usize; 3] = [0, 0, 0];
+
+        let record_dim = |path: &str, depth: usize, d3: &mut [usize; 3], sh: &mut [usize; 3]| {
+            let idx = match path {
+                "overworld" | "minecraft:overworld" => 0,
+                "the_nether" | "minecraft:the_nether" => 1,
+                "the_end" | "minecraft:the_end" => 2,
+                _ => return,
+            };
+            if depth >= 3 {
+                d3[idx] += 1;
+            } else {
+                sh[idx] += 1;
+            }
+        };
+
         let mut q_idx = 0usize;
-        while q_idx < queue.len() && visited.len() <= 128 {
+        while q_idx < queue.len() && visited.len() <= 512 {
             let (addr, depth) = queue[q_idx];
             q_idx += 1;
             if !region_idx.contains(addr, 24) {
@@ -2872,28 +2959,33 @@ where
             if depth > 0 {
                 if let Some((_ns, path)) = read_identifier_pair(addr, read_slice, oop_cfg, region_idx)
                 {
-                    match path.as_str() {
-                        "overworld" => return Dimension::Overworld,
-                        "the_nether" => return Dimension::TheNether,
-                        "the_end" => return Dimension::TheEnd,
-                        _ => {}
-                    }
+                    record_dim(path.as_str(), depth, &mut depth3_votes, &mut shallow_votes);
+                    continue;
                 }
                 if let Some(s) = read_java_string_content(addr, read_slice, oop_cfg, region_idx) {
-                    match s.as_str() {
-                        "minecraft:overworld" => return Dimension::Overworld,
-                        "minecraft:the_nether" => return Dimension::TheNether,
-                        "minecraft:the_end" => return Dimension::TheEnd,
-                        _ => {}
-                    }
+                    record_dim(s.as_str(), depth, &mut depth3_votes, &mut shallow_votes);
+                    continue;
                 }
             }
             if depth >= 4 {
                 continue;
             }
-            let Some(obj_bytes) = read_slice(addr, 256) else {
+            let read_len = if depth <= 1 { 512 } else { 256 };
+            let Some(obj_bytes) = read_slice(addr, read_len) else {
                 continue;
             };
+            // Skip large object arrays (e.g. PlayerInventory Object[36]) so BFS stays focused on World
+            if let Some(arr_len) = read_i32_le(&obj_bytes, 12) {
+                if (9..=4096).contains(&arr_len) {
+                    let looks_like_oop_arr = (0..4).all(|s| {
+                        let o = read_u32_le(&obj_bytes, 16 + s * 4).unwrap_or(0);
+                        o == 0 || region_idx.resolve_oop(o, oop_cfg, 16).is_some()
+                    });
+                    if looks_like_oop_arr {
+                        continue;
+                    }
+                }
+            }
             for oop in extract_object_oop_fields(&obj_bytes) {
                 let Some(child_addr) = region_idx.resolve_oop(oop, oop_cfg, 24) else {
                     continue;
@@ -2902,6 +2994,28 @@ where
                     queue.push((child_addr, depth + 1));
                 }
             }
+        }
+
+        let pick_vote = |v: [usize; 3]| -> Option<Dimension> {
+            let total = v[0] + v[1] + v[2];
+            if total == 0 {
+                return None;
+            }
+            if v[1] > v[0] && v[1] >= v[2] {
+                Some(Dimension::TheNether)
+            } else if v[2] > v[0] && v[2] > v[1] {
+                Some(Dimension::TheEnd)
+            } else if v[0] >= v[1] && v[0] >= v[2] {
+                Some(Dimension::Overworld)
+            } else {
+                None
+            }
+        };
+        if let Some(d) = pick_vote(depth3_votes) {
+            return d;
+        }
+        if let Some(d) = pick_vote(shallow_votes) {
+            return d;
         }
     }
 
@@ -2912,7 +3026,7 @@ where
 
     for rb in dominant_boxes {
         for &(_, name) in &rb.inline_hits {
-            if is_bastion_name(name) || name == "Nether Fossil" {
+            if is_bastion_name(name) || name == "Nether Fossil" || name == "Nether Fortress" {
                 nether_votes += 1;
                 continue;
             }
@@ -3201,7 +3315,7 @@ fn coalesce_structures<F>(
     player: Option<&PlayerPosition>,
 ) -> Vec<StructureResult>
 where
-    F: Fn(usize, usize) -> Option<Vec<u8>>,
+    F: Fn(usize, usize) -> Option<Vec<u8>> + Sync,
 {
     if raw_boxes.is_empty() {
         return Vec::new();
@@ -3219,21 +3333,20 @@ where
         max_z: i32,
     }
 
-    let mut parent_freq: HashMap<usize, usize> = HashMap::new();
     let parents_per_box: Vec<Vec<usize>> = raw_boxes
-        .iter()
-        .map(|rb| {
-            let ps = find_parent_start_objects(rb, oop_cfg);
-            for &p in &ps {
-                *parent_freq.entry(p).or_insert(0) += 1;
-            }
-            ps
-        })
+        .par_iter()
+        .map(|rb| find_parent_start_objects(rb, oop_cfg))
         .collect();
+    let mut parent_freq: HashMap<usize, usize> = HashMap::new();
+    for ps in &parents_per_box {
+        for &p in ps {
+            *parent_freq.entry(p).or_insert(0) += 1;
+        }
+    }
 
     let mut clusters: Vec<Cluster> = raw_boxes
-        .iter()
-        .zip(parents_per_box)
+        .par_iter()
+        .zip(parents_per_box.into_par_iter())
         .map(|(rb, parents)| {
             let mut piece = rb.clone();
             let mut hits = piece.inline_hits.clone();
@@ -5205,7 +5318,6 @@ where
                 c_idx,
                 *c_addr,
                 buf,
-                &cached_read,
                 need_player_scan,
                 cached_box_klass,
                 known_bb_klass,
@@ -5340,9 +5452,9 @@ where
         cache.blockbox_klass = known_bb_klass;
     }
 
-    let dominant_boxes: Vec<RawBlockBox> = if let Some(bbk) = known_bb_klass {
+    let mut dominant_boxes: Vec<RawBlockBox> = if let Some(bbk) = known_bb_klass {
         if cold_bb {
-            extract_all_blockboxes_by_klass(chunks, &cached_read, bbk)
+            extract_all_blockboxes_by_klass(chunks, bbk)
         } else {
             let mut boxes: Vec<RawBlockBox> =
                 raw_boxes.into_iter().filter(|b| b.klass_ptr == bbk).collect();
@@ -5352,6 +5464,9 @@ where
     } else {
         Vec::new()
     };
+    if !dominant_boxes.is_empty() {
+        populate_blockbox_metadata(&mut dominant_boxes, chunks, &chunk_starts, &cached_read);
+    }
 
     // === PHASE 2: Entity, Spawner, Chest/Loot & Dimension-Aware Structure Extraction ===
     let mut bp_by_bucket: HashMap<usize, Vec<VerifiedBlockPos>> = HashMap::new();

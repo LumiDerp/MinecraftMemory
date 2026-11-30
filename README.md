@@ -2,7 +2,7 @@
 
 > **Singleplayer learning only** — close completely before launching MCSR Ranked, multiplayer servers, or anticheat-protected games.
 
-A fast, zero-configuration, native-scrolling Rust memory radar for **Minecraft 1.16.1 Singleplayer** built on Win32 `VirtualQueryEx` / `ReadProcessMemory`, a 4-thread `rayon` worker pool (keeping CPU usage moderate alongside Minecraft), strict single-pass `O(N)` chunk extraction + `HashMap` reverse indexing, `memchr` + `regex::bytes`, `comfy-table`, `crossterm`, and `clap`.
+A fast, zero-configuration Rust memory radar for **Minecraft 1.16.1 Singleplayer** built on Win32 `VirtualQueryEx` / `ReadProcessMemory`, a 4-thread `rayon` worker pool (keeping CPU usage moderate alongside Minecraft), strict single-pass `O(N)` chunk extraction + `HashMap` reverse indexing, `memchr` + `regex::bytes`, `eframe`/`egui` (native GUI), native Win32 Console ANSI UI (interactive CLI), and `clap`.
 
 ## Architecture (3-Step Pipeline)
 
@@ -20,33 +20,52 @@ cargo test
 cargo run --release -- --self-test
 ```
 
-Launch Minecraft 1.16.1 singleplayer and run the interactive radar:
+Launch Minecraft 1.16.1 singleplayer and run the launcher (interactive GUI/CLI toggle menu):
 
 ```powershell
 cargo run --release
 ```
 
-### Hotkeys
+### Launch Mode Toggle (GUI vs CLI)
 
-- **`[Enter]`** — Rescan Now (background thread)
-- **`[L]`** — Toggle Live Radar (`2s` interval)
+Running `spawner_finder.exe` (or `cargo run --release`) without a mode flag opens an interactive **Mode Launcher** where you can toggle between **GUI (Native Window)** and **CLI (Terminal Radar)**:
+
+- **`[T]` / `[Tab]` / `[←→]`** — Toggle between GUI and CLI (saved automatically in `spawner_finder_mode.txt`)
+- **`[Enter]` / `[Space]`** — Launch the currently toggled mode
+- **`[1]` / `[G]`** — Launch GUI immediately
+- **`[2]` / `[C]`** — Launch CLI immediately
+- **`[Q]` / `[Esc]`** — Quit
+
+You can also switch between modes at runtime: press **`[G]`** inside the CLI to switch to the GUI, or click **`Switch to CLI`** in the GUI top bar.
+
+### CLI Mode Hotkeys
+
+- **`[Enter]` / `[S]`** — Rescan Now (background thread)
+- **`[L]`** — Toggle Live Radar (`1.5s` interval)
 - **`[1]`** — All Panels
 - **`[2]`** — Spawners Only
 - **`[3]`** — Structures Only
 - **`[4]`** — Chests Only
 - **`[R]`** — Toggle Range Filter (`RENDER ONLY` vs `ALL CACHED`)
-- **`[F]`** — Cycle Chests Filter (`ALL` (default) -> `TARGET ITEMS` (18 items) -> `NON-EMPTY`)
+- **`[F]`** — Cycle Chests Filter (`TARGET ITEMS` -> `NON-EMPTY` -> `ALL`)
 - **`[A]`** — Toggle Row Cap (`Top 20` vs `All`)
-- **`[Q]`** — Quit Immediately
+- **`[M]`** — Toggle 2D ASCII Mini-Radar
+- **`[C]`** — Clear World Knowledge Cache
+- **`[G]`** — Switch to Native GUI
+- **`[Q]` / `[Esc]`** — Quit Immediately
 
 ### CLI Flags
 
 ```powershell
+cargo run --release -- --cli                # Launch interactive CLI (Terminal Radar) directly
+cargo run --release -- --gui                # Launch native GUI window directly
+cargo run --release -- --default            # Skip prompt and launch saved default mode
+cargo run --release -- --toggle-default     # Flip saved default mode (GUI <-> CLI) and launch it
 cargo run --release -- --once               # Run one scan, print tables, and exit
-cargo run --release -- --live               # Start with Live Radar ON (2s auto-rescan)
+cargo run --release -- --live               # Start with Live Radar ON (1.5s auto-rescan)
 cargo run --release -- --all-cached         # Show cached structures beyond render distance
 cargo run --release -- --iron-only          # Filter chests to 18 highlighted target items / loot
 cargo run --release -- --non-empty          # Hide empty chests (only populated or loot chests)
-cargo run --release -- --view spawners      # Start filtered (all/spawners/structures/chests)
+cargo run --release -- --view spawners      # Start CLI filtered (all/spawners/structures/chests)
 cargo run --release -- --self-test          # Run offline synthetic heap verification
 ```

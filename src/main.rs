@@ -1,3 +1,4 @@
+mod cli;
 mod loot;
 mod memory;
 mod scanner;
@@ -5,6 +6,9 @@ mod ui;
 
 use clap::{Parser, ValueEnum};
 
+use crate::cli::{
+    load_saved_launch_mode, prompt_launch_mode, run_cli, save_launch_mode, CliExit, LaunchMode,
+};
 use crate::loot::generate_loot_items;
 use crate::memory::{
     instance_label_for, is_valid_hotspot_header, oop_configs_for_anchor, read_peb_strings_with,
@@ -18,7 +22,7 @@ use crate::scanner::{
     ChestResult, Dimension, JvmKlassCache, PlayerPosition, ScanSnapshot, SpawnerResult,
     StructureResult, ViewMode, WorldKnowledgeCache,
 };
-use crate::ui::{perform_live_scan, print_headless_summary, run_gui};
+use crate::ui::{perform_live_scan, print_headless_summary, run_gui, GuiExit};
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
 enum CliView {
@@ -45,7 +49,23 @@ impl From<CliView> for ViewMode {
     about = "Parallel, deadspace-trimmed live world radar for Minecraft 1.16.1 Singleplayer"
 )]
 struct Cli {
-    /// Start with Live Radar ON (rescans every 2s after previous scan finishes)
+    /// Launch directly in interactive CLI (terminal radar) mode
+    #[arg(long, conflicts_with_all = ["gui", "default_mode", "toggle_default", "once", "self_test"])]
+    cli: bool,
+
+    /// Launch directly in native GUI window mode
+    #[arg(long, conflicts_with_all = ["cli", "default_mode", "toggle_default", "once", "self_test"])]
+    gui: bool,
+
+    /// Skip the launch toggle prompt and start the saved default mode (GUI or CLI)
+    #[arg(long = "default", conflicts_with_all = ["cli", "gui", "toggle_default", "once", "self_test"])]
+    default_mode: bool,
+
+    /// Flip the saved default launch mode (GUI <-> CLI) and launch it immediately
+    #[arg(long = "toggle-default", conflicts_with_all = ["cli", "gui", "default_mode", "once", "self_test"])]
+    toggle_default: bool,
+
+    /// Start with Live Radar ON (rescans every 1.5s after previous scan finishes)
     #[arg(long, conflicts_with_all = ["once", "self_test"])]
     live: bool,
 
@@ -1908,12 +1928,53 @@ fn run_self_test() -> i32 {
     }
 }
 
+fn respawn_gui_process(
+    cli: &Cli,
+    override_xz: Option<(i32, i32)>,
+) -> i32 {
+    let Ok(exe) = std::env::current_exe() else {
+        eprintln!("Failed to resolve executable path to relaunch GUI.");
+        return 1;
+    };
+    let mut cmd = std::process::Command::new(exe);
+    cmd.arg("--gui");
+    if cli.live {
+        cmd.arg("--live");
+    }
+    if cli.all_cached {
+        cmd.arg("--all-cached");
+    }
+    if cli.all_chests {
+        cmd.arg("--all-chests");
+    } else if cli.non_empty || cli.loot_only {
+        cmd.arg("--non-empty");
+    } else if cli.iron_only {
+        cmd.arg("--iron-only");
+    }
+    if let Some((x, z)) = override_xz {
+        cmd.arg("--coords").arg(x.to_string()).arg(z.to_string());
+    }
+    if let Some(pid) = cli.pid {
+        cmd.arg("--pid").arg(pid.to_string());
+    }
+    match cmd.status() {
+        Ok(status) => status.code().unwrap_or(0),
+        Err(err) => {
+            eprintln!("Failed to relaunch GUI: {err}");
+            1
+        }
+    }
+}
+
 fn main() {
+    let worker_threads = std::thread::available_parallelism()
+        .map(|n| (n.get() / 2).clamp(4, 8))
+        .unwrap_or(4);
     let _ = rayon::ThreadPoolBuilder::new()
-        .num_threads(4)
+        .num_threads(worker_threads)
         .build_global();
     let cli = Cli::parse();
-    let _initial_view: ViewMode = cli.view.into();
+    let initial_view: ViewMode = cli.view.into();
     let render_only = !cli.all_cached;
     let initial_chest_filter = if cli.all_chests {
         ChestFilter::All
@@ -1939,13 +2000,58 @@ fn main() {
             }
         }
     } else {
-        run_gui(
-            cli.pid,
-            override_xz,
-            cli.live,
-            render_only,
-            initial_chest_filter,
-        )
+        let initial_mode = if cli.cli {
+            save_launch_mode(LaunchMode::Cli);
+            Some(LaunchMode::Cli)
+        } else if cli.gui {
+            save_launch_mode(LaunchMode::Gui);
+            Some(LaunchMode::Gui)
+        } else if cli.toggle_default {
+            let next = load_saved_launch_mode().toggle();
+            save_launch_mode(next);
+            Some(next)
+        } else if cli.default_mode {
+            Some(load_saved_launch_mode())
+        } else {
+            prompt_launch_mode()
+        };
+
+        let Some(mut mode) = initial_mode else {
+            std::process::exit(0);
+        };
+
+        let mut gui_ran_once = false;
+        loop {
+            match mode {
+                LaunchMode::Gui => {
+                    if gui_ran_once {
+                        break respawn_gui_process(&cli, override_xz);
+                    }
+                    gui_ran_once = true;
+                    match run_gui(
+                        cli.pid,
+                        override_xz,
+                        cli.live,
+                        render_only,
+                        initial_chest_filter,
+                    ) {
+                        GuiExit::Quit(c) => break c,
+                        GuiExit::SwitchToCli => mode = LaunchMode::Cli,
+                    }
+                }
+                LaunchMode::Cli => match run_cli(
+                    cli.pid,
+                    override_xz,
+                    cli.live,
+                    render_only,
+                    initial_chest_filter,
+                    initial_view,
+                ) {
+                    CliExit::Quit(c) => break c,
+                    CliExit::SwitchToGui => mode = LaunchMode::Gui,
+                },
+            }
+        }
     };
     std::process::exit(code);
 }
@@ -2019,5 +2125,214 @@ mod tests {
     #[test]
     fn test_knowledge_cache_and_guardrails() {
         verify_knowledge_cache_and_guardrails().expect("WorldKnowledgeCache & Mineshaft geometry guardrails");
+    }
+
+    #[test]
+    fn test_launch_mode_toggle_and_persistence() {
+        use crate::cli::{
+            load_launch_mode_from_path, render_launcher_menu, save_launch_mode_to_path, LaunchMode,
+        };
+
+        assert_eq!(LaunchMode::Gui.toggle(), LaunchMode::Cli);
+        assert_eq!(LaunchMode::Cli.toggle(), LaunchMode::Gui);
+        assert_eq!(LaunchMode::parse_str("cli"), Some(LaunchMode::Cli));
+        assert_eq!(LaunchMode::parse_str("GUI"), Some(LaunchMode::Gui));
+        assert_eq!(LaunchMode::parse_str("invalid"), None);
+
+        let tmp = std::env::temp_dir().join("spawner_finder_test_mode.txt");
+        let _ = std::fs::remove_file(&tmp);
+        assert_eq!(load_launch_mode_from_path(&tmp), LaunchMode::Gui);
+
+        save_launch_mode_to_path(&tmp, LaunchMode::Cli).expect("write mode file");
+        assert_eq!(load_launch_mode_from_path(&tmp), LaunchMode::Cli);
+        save_launch_mode_to_path(&tmp, LaunchMode::Gui).expect("overwrite mode file");
+        assert_eq!(load_launch_mode_from_path(&tmp), LaunchMode::Gui);
+        let _ = std::fs::remove_file(&tmp);
+
+        let gui_menu = render_launcher_menu(LaunchMode::Gui);
+        assert!(gui_menu.contains("[● GUI ]"));
+        assert!(gui_menu.contains("GUI (Native Window)"));
+        let cli_menu = render_launcher_menu(LaunchMode::Cli);
+        assert!(cli_menu.contains("[● CLI ]"));
+        assert!(cli_menu.contains("CLI (Terminal Radar)"));
+    }
+
+    #[test]
+    fn test_cli_frame_rendering_views_quota_and_radar() {
+        use crate::cli::{render_cli_frame, CliViewState};
+
+        let (mut snap, _cache) =
+            build_synthetic_heap_snapshot().expect("synthetic heap snapshot for CLI test");
+        snap.barter_quota = BarterQuota {
+            ender_pearls: 20,
+            obsidian: 21,
+            fire_res_potions: 2,
+            string: 72,
+            ..Default::default()
+        };
+        snap.barter_quota.recompute();
+        assert!(snap.barter_quota.all_met);
+
+        let full_frame = render_cli_frame(&CliViewState {
+            snapshot: Some(&snap),
+            error_msg: None,
+            toast_msg: None,
+            is_scanning: false,
+            scan_elapsed_secs: 0.0,
+            live_radar: true,
+            render_only: true,
+            view_mode: ViewMode::All,
+            chest_filter: ChestFilter::TargetItems,
+            cap_rows: true,
+            show_radar: true,
+            term_width: 110,
+        });
+        assert!(full_frame.contains("MCSR HEAP RADAR — 1.16.1 (CLI)"));
+        assert!(full_frame.contains("OVERWORLD"));
+        assert!(full_frame.contains("Nether: (13, -25)"));
+        assert!(full_frame.contains("QUOTA COMPLETE"));
+        assert!(full_frame.contains("2D ASCII RADAR"));
+        assert!(full_frame.contains("MOB SPAWNERS (2)"));
+        assert!(full_frame.contains("STRUCTURES (5)"));
+        assert!(full_frame.contains("CHESTS & LOOT (4)"));
+        assert!(full_frame.contains("Blaze"));
+        assert!(full_frame.contains("Silverfish"));
+        assert!(full_frame.contains("Desert Temple"));
+
+        let spawner_only = render_cli_frame(&CliViewState {
+            snapshot: Some(&snap),
+            error_msg: None,
+            toast_msg: None,
+            is_scanning: false,
+            scan_elapsed_secs: 0.0,
+            live_radar: false,
+            render_only: true,
+            view_mode: ViewMode::Spawners,
+            chest_filter: ChestFilter::All,
+            cap_rows: false,
+            show_radar: false,
+            term_width: 100,
+        });
+        assert!(spawner_only.contains("MOB SPAWNERS (2)"));
+        assert!(!spawner_only.contains("=== STRUCTURES"));
+        assert!(!spawner_only.contains("=== CHESTS & LOOT"));
+        assert!(!spawner_only.contains("2D ASCII RADAR"));
+    }
+
+    #[test]
+    fn test_prefix_sampling_with_large_array_and_nether_over_spawnpoint() {
+        use crate::memory::has_hotspot_header_in_prefix;
+
+        // 1. Buffer starting with a 64 KB block of non-header array data (e.g., Overworld chunk data)
+        //    followed by a valid HotSpot object in the second 64 KB block must NOT be dropped!
+        let mut heap_buf = vec![0u8; 256 * 1024];
+        for i in (0..65_536).step_by(8) {
+            heap_buf[i..i + 8].copy_from_slice(&0xFFFF_1234_5678_9ABCu64.to_le_bytes());
+        }
+        write_u64(&mut heap_buf, 65_536, 0x0000_0000_0000_0001);
+        write_u32(&mut heap_buf, 65_536 + 8, 0x2010_5550);
+        assert!(has_hotspot_header_in_prefix(&heap_buf));
+
+        // 2. ServerPlayerEntity in The Nether with spawnPointDimension = overworld (depth 2)
+        //    and world.dimensionKey = the_nether (depth 3) MUST detect Dimension::TheNether!
+        let base: usize = 0x2000_0000;
+        let mut buf = vec![0u8; 256 * 1024];
+        let mark: u64 = 1;
+        let mark_aged: u64 = 0x19;
+        let k_box: u32 = 0x2010_5550;
+        let k_player: u32 = 0x2010_5AA0;
+        let k_ab: u32 = 0x2010_5CC0;
+        let k_vec: u32 = 0x2010_6110;
+        let k_arr: u32 = 0x2015_3330;
+        let k_tag: u32 = 0x2018_6660;
+        let k_str: u32 = 0x2018_7770;
+        let oop = |off: usize| -> u32 { ((base + off) >> 3) as u32 };
+        let write_jstr = |b: &mut [u8], str_off: usize, arr_off: usize, text: &str| {
+            let raw: Vec<u8> = text.encode_utf16().flat_map(|u| u.to_le_bytes()).collect();
+            write_u64(b, arr_off, mark_aged);
+            write_u32(b, arr_off + 8, k_arr);
+            write_i32(b, arr_off + 12, text.len() as i32);
+            b[arr_off + 16..arr_off + 16 + raw.len()].copy_from_slice(&raw);
+            write_u64(b, str_off, mark_aged);
+            write_u32(b, str_off + 8, k_str);
+            write_u32(b, str_off + 12, oop(arr_off));
+        };
+
+        let hw = PLAYER_BOX_WIDTH_F32 * 0.5;
+        let (px, py, pz) = (50.5_f64, 64.0_f64, 50.5_f64);
+        for &(off, m) in &[(0x0200usize, mark), (0x0400usize, mark_aged)] {
+            write_u64(&mut buf, off, m);
+            write_u32(&mut buf, off + 8, k_box);
+            for (i, &v) in [px - hw, py, pz - hw, px + hw, py + 1.8, pz + hw].iter().enumerate() {
+                write_f64(&mut buf, off + 16 + i * 8, v);
+            }
+        }
+        write_u64(&mut buf, 0x0600, mark);
+        write_u32(&mut buf, 0x0608, k_vec);
+        write_f64(&mut buf, 0x0610, px);
+        write_f64(&mut buf, 0x0618, py);
+        write_f64(&mut buf, 0x0620, pz);
+        write_u64(&mut buf, 0x0800, mark);
+        write_u32(&mut buf, 0x0808, k_ab);
+        buf[0x080C..0x0810].copy_from_slice(&0.05_f32.to_le_bytes());
+        buf[0x0810..0x0814].copy_from_slice(&0.1_f32.to_le_bytes());
+
+        write_jstr(&mut buf, 0x1040, 0x1000, "minecraft");
+        write_jstr(&mut buf, 0x1140, 0x1100, "overworld");
+        write_jstr(&mut buf, 0x11C0, 0x1180, "the_nether");
+
+        // spawnPointDimension RegistryKey -> Identifier("minecraft", "overworld") at depth 2
+        write_u64(&mut buf, 0x1200, mark_aged);
+        write_u32(&mut buf, 0x1208, k_tag);
+        write_u32(&mut buf, 0x120C, oop(0x1040));
+        write_u32(&mut buf, 0x1210, oop(0x1140));
+
+        // world.dimensionKey RegistryKey -> Identifier("minecraft", "the_nether") at depth 3
+        write_u64(&mut buf, 0x1280, mark_aged);
+        write_u32(&mut buf, 0x1288, k_tag);
+        write_u32(&mut buf, 0x128C, oop(0x1040));
+        write_u32(&mut buf, 0x1290, oop(0x11C0));
+        write_u64(&mut buf, 0x1300, mark_aged);
+        write_u32(&mut buf, 0x1308, k_tag);
+        write_u32(&mut buf, 0x130C, oop(0x1280));
+        write_u64(&mut buf, 0x1400, mark_aged);
+        write_u32(&mut buf, 0x1408, k_tag);
+        write_u32(&mut buf, 0x140C, oop(0x1300));
+
+        // PlayerEntity with spawnPointDimension (+0x18 -> 0x1200) BEFORE world (+0x20 -> 0x1400)
+        write_u64(&mut buf, 0x1500, mark);
+        write_u32(&mut buf, 0x1508, k_player);
+        write_u32(&mut buf, 0x150C, oop(0x0400));
+        write_u32(&mut buf, 0x1510, oop(0x0600));
+        write_u32(&mut buf, 0x1514, oop(0x0800));
+        write_u32(&mut buf, 0x1518, oop(0x1200));
+        write_u32(&mut buf, 0x151C, oop(0x1400));
+
+        let spans = [(base, buf.len())];
+        let (active_chunks, trimmed) = trim_zero_deadspace(base, &buf);
+        let reader = |addr: usize, size: usize| -> Option<Vec<u8>> {
+            let start = addr.checked_sub(base)?;
+            if start < buf.len() {
+                Some(buf[start..(start + size).min(buf.len())].to_vec())
+            } else {
+                None
+            }
+        };
+        let mut cache = JvmKlassCache {
+            pid: Some(66666),
+            ..Default::default()
+        };
+        let snap = run_world_scan(
+            &active_chunks,
+            &reader,
+            &spans,
+            66666,
+            12,
+            192,
+            &mut cache,
+            trimmed,
+            None,
+        );
+        assert_eq!(snap.dimension, Dimension::TheNether);
     }
 }

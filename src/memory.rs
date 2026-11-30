@@ -61,7 +61,7 @@ pub const DEADSPACE_BLOCK_SIZE: usize = 65_536; // 64 KB
 pub const MAX_READ_SIZE: usize = 32 * 1024 * 1024; // 32 MB coalesced reads
 pub const FALLBACK_READ_SIZE: usize = 4 * 1024 * 1024; // 4 MB GC fallback
 pub const ACTIVE_CHUNK_SIZE: usize = 6 * 1024 * 1024; // ~6 MB parallel worker chunks
-pub const CHUNK_OVERLAP: usize = 8192;
+pub const CHUNK_OVERLAP: usize = 32_768; // 32 KB overlap covers ±16 KB structure/spawner windows
 
 const MAX_USERMODE_ADDR: usize = 0x0000_7FFF_FFFF_FFFF;
 
@@ -508,7 +508,15 @@ pub fn filter_heap_spans_around_addr(
 
 // --- Zero-Deadspace Trimmer (Cross-Platform for Tests & Live Scans) ---
 
-/// Slice raw buffer into 64 KB blocks, discard strided all-zero deadspace,
+#[inline]
+fn is_block_all_zero(blk: &[u8]) -> bool {
+    let (prefix, words, suffix) = unsafe { blk.align_to::<u64>() };
+    prefix.iter().all(|&b| b == 0)
+        && words.iter().all(|&w| w == 0)
+        && suffix.iter().all(|&b| b == 0)
+}
+
+/// Slice raw buffer into 64 KB blocks, discard all-zero deadspace,
 /// and coalesce active ranges into ~6 MB parallel chunks with 8192 B overlap.
 pub fn trim_zero_deadspace(base_addr: usize, raw_buf: &[u8]) -> (Vec<(usize, Vec<u8>)>, usize) {
     let buf_len = raw_buf.len();
@@ -519,7 +527,7 @@ pub fn trim_zero_deadspace(base_addr: usize, raw_buf: &[u8]) -> (Vec<(usize, Vec
     while off < buf_len {
         let end = (off + DEADSPACE_BLOCK_SIZE).min(buf_len);
         let blk = &raw_buf[off..end];
-        let is_zero = blk.iter().step_by(4096).all(|&b| b == 0);
+        let is_zero = is_block_all_zero(blk);
         if is_zero {
             trimmed_bytes += end - off;
         } else if let Some(last) = active_ranges.last_mut() {
@@ -1217,11 +1225,18 @@ pub fn read_process_bytes_by_addr(handle_addr: usize, address: usize, size: usiz
 }
 
 #[cfg(windows)]
-pub fn read_process_bytes(handle: HANDLE, address: usize, size: usize) -> Option<Vec<u8>> {
+pub fn read_process_bytes_into(
+    handle: HANDLE,
+    address: usize,
+    size: usize,
+    buf: &mut Vec<u8>,
+) -> Option<usize> {
     if address == 0 || size == 0 {
         return None;
     }
-    let mut buf = vec![0u8; size];
+    if buf.len() < size {
+        buf.resize(size, 0);
+    }
     let mut bytes_read: usize = 0;
     let ok = unsafe {
         ReadProcessMemory(
@@ -1235,77 +1250,78 @@ pub fn read_process_bytes(handle: HANDLE, address: usize, size: usize) -> Option
     if ok == 0 || bytes_read == 0 {
         return None;
     }
+    Some(bytes_read)
+}
+
+#[cfg(windows)]
+pub fn read_process_bytes(handle: HANDLE, address: usize, size: usize) -> Option<Vec<u8>> {
+    let mut buf = Vec::new();
+    let bytes_read = read_process_bytes_into(handle, address, size, &mut buf)?;
     buf.truncate(bytes_read);
     Some(buf)
 }
 
-/// Quick check that the first active 64 KB block contains at least one valid HotSpot header,
-/// skipping non-JVM OpenGL / LWJGL native buffers.
+/// Sample non-zero 64 KB blocks across `buf` for at least one valid HotSpot header,
+/// skipping non-JVM OpenGL / LWJGL native buffers without dropping heap regions
+/// that begin with large primitive arrays.
 pub fn has_hotspot_header_in_prefix(buf: &[u8]) -> bool {
+    let mut checked_blocks = 0usize;
     let mut blk_off = 0usize;
-    while blk_off < buf.len() {
+    while blk_off < buf.len() && checked_blocks < 16 {
         let end = (blk_off + DEADSPACE_BLOCK_SIZE).min(buf.len());
         let blk = &buf[blk_off..end];
-        if !blk.iter().step_by(4096).all(|&b| b == 0) {
+        if !is_block_all_zero(blk) {
+            checked_blocks += 1;
             let scan_len = blk.len().min(4096);
             let mut off = 0usize;
             while off + 12 <= scan_len {
                 if let (Some(m), Some(k)) = (read_u64_le(blk, off), read_u32_le(blk, off + 8)) {
-                    if (m & 0x03) == 0x01 && is_valid_hotspot_header(m, k) {
+                    if is_valid_hotspot_header(m, k) {
                         return true;
                     }
                 }
                 off += 8;
             }
-            return false;
         }
         blk_off = end;
     }
     false
 }
 
+#[allow(dead_code)]
 #[cfg(windows)]
 pub fn read_active_chunks_from_spans(
     handle: HANDLE,
     spans: &[(usize, usize)],
 ) -> (Vec<(usize, Vec<u8>)>, usize) {
-    let mut all_chunks: Vec<(usize, Vec<u8>)> = Vec::new();
-    let mut total_trimmed = 0usize;
+    read_active_chunks_from_spans_filtered(handle, spans, None)
+}
 
+#[cfg(windows)]
+pub fn read_active_chunks_from_spans_filtered(
+    handle: HANDLE,
+    spans: &[(usize, usize)],
+    heap_reservation: Option<(usize, usize)>,
+) -> (Vec<(usize, Vec<u8>)>, usize) {
+    use rayon::prelude::*;
+
+    const PARALLEL_READ_SIZE: usize = 8 * 1024 * 1024;
+    let handle_addr = handle as usize;
+    let trust_heap = heap_reservation.is_some();
+
+    let mut tasks: Vec<(usize, usize)> = Vec::new();
     for &(base, region_size) in spans {
+        if let Some((res_start, res_end)) = heap_reservation {
+            let span_end = base.saturating_add(region_size);
+            if span_end <= res_start || base >= res_end {
+                continue;
+            }
+        }
         let mut offset = 0usize;
         while offset < region_size {
             let chunk_addr = base + offset;
-            let read_len = MAX_READ_SIZE.min(region_size - offset);
-            if let Some(data) = read_process_bytes(handle, chunk_addr, read_len) {
-                if has_hotspot_header_in_prefix(&data) {
-                    let (c_list, t_bytes) = trim_zero_deadspace(chunk_addr, &data);
-                    all_chunks.extend(c_list);
-                    total_trimmed += t_bytes;
-                } else {
-                    total_trimmed += data.len();
-                }
-            } else {
-                let mut sub_off = 0usize;
-                while sub_off < read_len {
-                    let sub_len = FALLBACK_READ_SIZE.min(read_len - sub_off);
-                    if let Some(sub_data) = read_process_bytes(handle, chunk_addr + sub_off, sub_len) {
-                        if has_hotspot_header_in_prefix(&sub_data) {
-                            let (c_list, t_bytes) =
-                                trim_zero_deadspace(chunk_addr + sub_off, &sub_data);
-                            all_chunks.extend(c_list);
-                            total_trimmed += t_bytes;
-                        } else {
-                            total_trimmed += sub_data.len();
-                        }
-                    }
-                    if sub_off + sub_len >= read_len {
-                        break;
-                    }
-                    sub_off += 1.max(sub_len.saturating_sub(CHUNK_OVERLAP));
-                }
-            }
-
+            let read_len = PARALLEL_READ_SIZE.min(region_size - offset);
+            tasks.push((chunk_addr, read_len));
             if offset + read_len >= region_size {
                 break;
             }
@@ -1313,5 +1329,55 @@ pub fn read_active_chunks_from_spans(
         }
     }
 
+    let results: Vec<(Vec<(usize, Vec<u8>)>, usize)> = tasks
+        .into_par_iter()
+        .map_init(
+            || Vec::with_capacity(PARALLEL_READ_SIZE),
+            |scratch, (chunk_addr, read_len)| {
+                let h = handle_addr as HANDLE;
+                if let Some(n) = read_process_bytes_into(h, chunk_addr, read_len, scratch) {
+                    let data = &scratch[..n];
+                    if trust_heap || has_hotspot_header_in_prefix(data) {
+                        trim_zero_deadspace(chunk_addr, data)
+                    } else {
+                        (Vec::new(), n)
+                    }
+                } else {
+                    let mut local_chunks = Vec::new();
+                    let mut local_trimmed = 0usize;
+                    let mut sub_off = 0usize;
+                    while sub_off < read_len {
+                        let sub_len = FALLBACK_READ_SIZE.min(read_len - sub_off);
+                        if let Some(n) =
+                            read_process_bytes_into(h, chunk_addr + sub_off, sub_len, scratch)
+                        {
+                            let sub_data = &scratch[..n];
+                            if trust_heap || has_hotspot_header_in_prefix(sub_data) {
+                                let (c_list, t_bytes) =
+                                    trim_zero_deadspace(chunk_addr + sub_off, sub_data);
+                                local_chunks.extend(c_list);
+                                local_trimmed += t_bytes;
+                            } else {
+                                local_trimmed += n;
+                            }
+                        }
+                        if sub_off + sub_len >= read_len {
+                            break;
+                        }
+                        sub_off += 1.max(sub_len.saturating_sub(CHUNK_OVERLAP));
+                    }
+                    (local_chunks, local_trimmed)
+                }
+            },
+        )
+        .collect();
+
+    let mut all_chunks: Vec<(usize, Vec<u8>)> = Vec::new();
+    let mut total_trimmed = 0usize;
+    for (c_list, t_bytes) in results {
+        all_chunks.extend(c_list);
+        total_trimmed += t_bytes;
+    }
+    all_chunks.sort_unstable_by_key(|(addr, _)| *addr);
     (all_chunks, total_trimmed)
 }
