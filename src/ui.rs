@@ -10,7 +10,8 @@ use eframe::egui::{self, Align, Align2, Color32, FontId, Layout, Pos2, Rect, Rou
 
 use crate::memory::{
     collect_private_heap_spans, detect_game_dir, instance_label_for, open_minecraft_process,
-    read_active_chunks_from_spans, read_process_bytes_by_addr, read_render_distance_from_dir,
+    read_active_chunks_from_spans_filtered, read_process_bytes_by_addr,
+    read_render_distance_from_dir,
 };
 use crate::scanner::{
     filter_snapshot, run_world_scan, BarterQuota, ChestFilter, ChestResult, Dimension,
@@ -49,12 +50,25 @@ pub fn perform_live_scan(
     if cache.pid != Some(info.pid) {
         cache.reset_for_pid(info.pid);
     }
-    let game_dir_res = detect_game_dir(&info);
-    cache.game_dir = Some(game_dir_res.dir.clone());
-    let (rd_chunks, max_render_blocks) = read_render_distance_from_dir(&game_dir_res.dir);
+    let game_dir = if let Some(dir) = &cache.game_dir {
+        dir.clone()
+    } else {
+        let res = detect_game_dir(&info);
+        cache.game_dir = Some(res.dir.clone());
+        res.dir
+    };
+    let (rd_chunks, max_render_blocks) = read_render_distance_from_dir(&game_dir);
 
     let spans = collect_private_heap_spans(handle.raw);
-    let (active_chunks, trimmed_bytes) = read_active_chunks_from_spans(handle.raw, &spans);
+    let (mut active_chunks, mut trimmed_bytes) =
+        read_active_chunks_from_spans_filtered(handle.raw, &spans, cache.heap_reservation);
+    if active_chunks.is_empty() && cache.heap_reservation.is_some() {
+        cache.invalidate_heuristics();
+        let (fb_chunks, fb_trimmed) =
+            read_active_chunks_from_spans_filtered(handle.raw, &spans, None);
+        active_chunks = fb_chunks;
+        trimmed_bytes = fb_trimmed;
+    }
     let override_player = override_xz.map(|(x, z)| (x as f64, 64.0, z as f64));
     let raw_handle_addr = handle.raw as usize;
 
@@ -69,7 +83,7 @@ pub fn perform_live_scan(
         trimmed_bytes,
         override_player,
     );
-    let label = instance_label_for(&game_dir_res.dir);
+    let label = instance_label_for(&game_dir);
     snap.instance_name = if label.is_empty() { None } else { Some(label) };
     Ok(snap)
 }
@@ -163,7 +177,7 @@ pub fn print_headless_summary(
     }
 }
 
-fn emit_completion_chime() {
+pub fn emit_completion_chime() {
     use std::io::{stdout, Write};
     print!("\x07");
     let _ = stdout().flush();
@@ -171,6 +185,12 @@ fn emit_completion_chime() {
     unsafe {
         windows_sys::Win32::System::Diagnostics::Debug::MessageBeep(0x0000_0040);
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GuiExit {
+    Quit(i32),
+    SwitchToCli,
 }
 
 enum WorkerCmd {
@@ -234,6 +254,7 @@ struct RadarApp {
     cmd_tx: mpsc::Sender<WorkerCmd>,
     msg_rx: mpsc::Receiver<WorkerMsg>,
     scanning: Arc<AtomicBool>,
+    switch_to_cli: Arc<AtomicBool>,
     snapshot: Option<ScanSnapshot>,
     error_msg: Option<String>,
     live_radar: bool,
@@ -253,6 +274,7 @@ impl RadarApp {
         start_live: bool,
         initial_render_only: bool,
         initial_chest_filter: ChestFilter,
+        switch_to_cli: Arc<AtomicBool>,
     ) -> Self {
         let mut visuals = egui::Visuals::dark();
         visuals.panel_fill = BG_DARK;
@@ -283,6 +305,7 @@ impl RadarApp {
             cmd_tx,
             msg_rx,
             scanning,
+            switch_to_cli,
             snapshot: None,
             error_msg: None,
             live_radar: start_live,
@@ -599,6 +622,16 @@ impl eframe::App for RadarApp {
                         }
 
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if ui
+                                .add(egui::Button::new(
+                                    egui::RichText::new("Switch to CLI").color(CYAN),
+                                ))
+                                .clicked()
+                            {
+                                self.switch_to_cli.store(true, Ordering::Relaxed);
+                                crate::cli::save_launch_mode(crate::cli::LaunchMode::Cli);
+                                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                            }
                             if ui.button("Clear Cache").clicked() {
                                 let _ = self.cmd_tx.send(WorkerCmd::ClearCache);
                             }
@@ -841,13 +874,15 @@ pub fn run_gui(
     start_live: bool,
     initial_render_only: bool,
     initial_chest_filter: ChestFilter,
-) -> i32 {
+) -> GuiExit {
     let native_opts = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([1360.0, 840.0])
             .with_min_inner_size([960.0, 620.0]),
         ..Default::default()
     };
+    let switch_to_cli = Arc::new(AtomicBool::new(false));
+    let switch_flag = Arc::clone(&switch_to_cli);
 
     match eframe::run_native(
         "MCSR Heap Radar — 1.16.1",
@@ -860,13 +895,20 @@ pub fn run_gui(
                 start_live,
                 initial_render_only,
                 initial_chest_filter,
+                switch_flag,
             )))
         }),
     ) {
-        Ok(()) => 0,
+        Ok(()) => {
+            if switch_to_cli.load(Ordering::Relaxed) {
+                GuiExit::SwitchToCli
+            } else {
+                GuiExit::Quit(0)
+            }
+        }
         Err(err) => {
             eprintln!("GUI error: {err}");
-            1
+            GuiExit::Quit(1)
         }
     }
 }
