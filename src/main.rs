@@ -1928,16 +1928,20 @@ fn run_self_test() -> i32 {
     }
 }
 
-fn respawn_gui_process(
+fn respawn_mode_process(
     cli: &Cli,
+    target_mode: LaunchMode,
     override_xz: Option<(i32, i32)>,
 ) -> i32 {
     let Ok(exe) = std::env::current_exe() else {
-        eprintln!("Failed to resolve executable path to relaunch GUI.");
+        eprintln!("Failed to resolve executable path to relaunch.");
         return 1;
     };
     let mut cmd = std::process::Command::new(exe);
-    cmd.arg("--gui");
+    match target_mode {
+        LaunchMode::Gui => cmd.arg("--gui"),
+        LaunchMode::Cli => cmd.arg("--cli"),
+    };
     if cli.live {
         cmd.arg("--live");
     }
@@ -1960,7 +1964,7 @@ fn respawn_gui_process(
     match cmd.status() {
         Ok(status) => status.code().unwrap_or(0),
         Err(err) => {
-            eprintln!("Failed to relaunch GUI: {err}");
+            eprintln!("Failed to relaunch {}: {err}", target_mode.display_label());
             1
         }
     }
@@ -2016,41 +2020,32 @@ fn main() {
             prompt_launch_mode()
         };
 
-        let Some(mut mode) = initial_mode else {
+        let Some(mode) = initial_mode else {
             std::process::exit(0);
         };
 
-        let mut gui_ran_once = false;
-        loop {
-            match mode {
-                LaunchMode::Gui => {
-                    if gui_ran_once {
-                        break respawn_gui_process(&cli, override_xz);
-                    }
-                    gui_ran_once = true;
-                    match run_gui(
-                        cli.pid,
-                        override_xz,
-                        cli.live,
-                        render_only,
-                        initial_chest_filter,
-                    ) {
-                        GuiExit::Quit(c) => break c,
-                        GuiExit::SwitchToCli => mode = LaunchMode::Cli,
-                    }
-                }
-                LaunchMode::Cli => match run_cli(
-                    cli.pid,
-                    override_xz,
-                    cli.live,
-                    render_only,
-                    initial_chest_filter,
-                    initial_view,
-                ) {
-                    CliExit::Quit(c) => break c,
-                    CliExit::SwitchToGui => mode = LaunchMode::Gui,
-                },
-            }
+        match mode {
+            LaunchMode::Gui => match run_gui(
+                cli.pid,
+                override_xz,
+                cli.live,
+                render_only,
+                initial_chest_filter,
+            ) {
+                GuiExit::Quit(c) => c,
+                GuiExit::SwitchToCli => respawn_mode_process(&cli, LaunchMode::Cli, override_xz),
+            },
+            LaunchMode::Cli => match run_cli(
+                cli.pid,
+                override_xz,
+                cli.live,
+                render_only,
+                initial_chest_filter,
+                initial_view,
+            ) {
+                CliExit::Quit(c) => c,
+                CliExit::SwitchToGui => respawn_mode_process(&cli, LaunchMode::Gui, override_xz),
+            },
         }
     };
     std::process::exit(code);
@@ -2217,6 +2212,78 @@ mod tests {
         assert!(!spawner_only.contains("=== STRUCTURES"));
         assert!(!spawner_only.contains("=== CHESTS & LOOT"));
         assert!(!spawner_only.contains("2D ASCII RADAR"));
+    }
+
+    #[test]
+    fn test_cli_viewport_scrolling_and_top_accessibility() {
+        use crate::cli::{render_cli_viewport, CliViewState};
+        use crate::scanner::ChestResult;
+
+        let (mut snap, _cache) =
+            build_synthetic_heap_snapshot().expect("synthetic heap snapshot for CLI scroll test");
+
+        // Populate many chests so the output far exceeds a standard 24-row terminal.
+        for i in 0..60 {
+            snap.chests.push(ChestResult {
+                label: format!("Loot Chest #{:02} (Gold Ingot x4)", i),
+                is_loot: false,
+                loot_type: None,
+                has_target_item: true,
+                is_non_empty: true,
+                x: 100.0 + i as f64,
+                y: 64,
+                z: -200.0 - i as f64,
+                horiz_dist: Some(10.0 + i as f64),
+                dist_str: format!("{:.1}m", 10.0 + i as f64),
+                vert_str: "+0".to_string(),
+                dir_str: "N".to_string(),
+                yaw_str: "0.0".to_string(),
+                pitch_str: "0.0".to_string(),
+            });
+        }
+
+        let state = CliViewState {
+            snapshot: Some(&snap),
+            error_msg: None,
+            toast_msg: None,
+            is_scanning: false,
+            scan_elapsed_secs: 0.0,
+            live_radar: true,
+            render_only: false,
+            view_mode: ViewMode::All,
+            chest_filter: ChestFilter::All,
+            cap_rows: false,
+            show_radar: false,
+            term_width: 110,
+        };
+
+        let term_height = 24;
+        let top_vp = render_cli_viewport(&state, 0, term_height);
+        assert_eq!(top_vp.scroll_offset, 0);
+        assert!(top_vp.max_scroll > 30);
+        assert_eq!(top_vp.output.split('\n').count(), term_height);
+        assert!(top_vp.output.contains("MCSR HEAP RADAR — 1.16.1 (CLI)"));
+        assert!(top_vp.output.contains("• TOP]"));
+        assert!(top_vp.output.contains("[Home/End]"));
+        assert!(!top_vp.output.contains("Loot Chest #59"));
+
+        let mid_vp = render_cli_viewport(&state, 20, term_height);
+        assert_eq!(mid_vp.scroll_offset, 20);
+        assert_eq!(mid_vp.output.split('\n').count(), term_height);
+        assert!(!mid_vp.output.contains("MCSR HEAP RADAR — 1.16.1 (CLI)"));
+        assert!(mid_vp.output.contains("[Home/End]"));
+
+        // Overshooting scroll_offset clamps cleanly to max_scroll and shows the bottom items.
+        let end_vp = render_cli_viewport(&state, usize::MAX, term_height);
+        assert_eq!(end_vp.scroll_offset, end_vp.max_scroll);
+        assert_eq!(end_vp.output.split('\n').count(), term_height);
+        assert!(end_vp.output.contains("• END]"));
+        assert!(end_vp.output.contains("Loot Chest #59"));
+
+        // Scrolling back to 0 always brings the top header back into view.
+        let back_to_top = render_cli_viewport(&state, 0, term_height);
+        assert!(back_to_top.output.contains("MCSR HEAP RADAR — 1.16.1 (CLI)"));
+        assert!(back_to_top.output.contains("• TOP]"));
     }
 
     #[test]

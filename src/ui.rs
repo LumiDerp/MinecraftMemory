@@ -127,7 +127,7 @@ pub fn print_headless_summary(
     println!("\n=== MOB SPAWNERS ({}) ===", vis_sp.len());
     for (i, sp) in vis_sp.iter().enumerate() {
         println!(
-            "  {}. {:<10} ({}, {}, {})  {}  {}  {}  Yaw {}  Pitch {}  Timer {}",
+            "  {}. {:<10} ({}, {}, {})  {}  {}  {}  Yaw {}  Timer {}",
             i + 1,
             sp.mob_type,
             sp.x,
@@ -137,7 +137,6 @@ pub fn print_headless_summary(
             sp.vert_str,
             sp.dir_str,
             sp.yaw_str,
-            sp.pitch_str,
             sp.timer_str
         );
     }
@@ -145,18 +144,16 @@ pub fn print_headless_summary(
     println!("\n=== STRUCTURES ({}) ===", vis_st.len());
     for (i, st) in vis_st.iter().enumerate() {
         println!(
-            "  {}. {:<24} ({}, {}, {})  {}  {}  {}  {}  Yaw {}  Pitch {}",
+            "  {}. {:<24} ({}, {}, {})  {}  {}  {}  Yaw {}",
             i + 1,
             st.structure_type,
             st.center_x,
             st.center_y,
             st.center_z,
-            st.span_str,
             st.dist_str,
             st.vert_str,
             st.dir_str,
-            st.yaw_str,
-            st.pitch_str
+            st.yaw_str
         );
     }
 
@@ -196,6 +193,7 @@ pub enum GuiExit {
 enum WorkerCmd {
     ScanNow,
     ClearCache,
+    Shutdown,
 }
 
 enum WorkerMsg {
@@ -211,7 +209,7 @@ fn spawn_scanner_worker(
     msg_tx: mpsc::Sender<WorkerMsg>,
     scanning_flag: Arc<AtomicBool>,
     ctx: egui::Context,
-) {
+) -> thread::JoinHandle<()> {
     thread::spawn(move || {
         let mut klass_cache = JvmKlassCache::default();
         let mut knowledge_cache = WorldKnowledgeCache::default();
@@ -219,6 +217,7 @@ fn spawn_scanner_worker(
 
         while let Ok(cmd) = cmd_rx.recv() {
             match cmd {
+                WorkerCmd::Shutdown => break,
                 WorkerCmd::ClearCache => {
                     knowledge_cache.clear();
                     prev_quota_met = false;
@@ -247,12 +246,13 @@ fn spawn_scanner_worker(
                 }
             }
         }
-    });
+    })
 }
 
 struct RadarApp {
     cmd_tx: mpsc::Sender<WorkerCmd>,
     msg_rx: mpsc::Receiver<WorkerMsg>,
+    worker_handle: Option<thread::JoinHandle<()>>,
     scanning: Arc<AtomicBool>,
     switch_to_cli: Arc<AtomicBool>,
     snapshot: Option<ScanSnapshot>,
@@ -291,7 +291,7 @@ impl RadarApp {
         let (cmd_tx, cmd_rx) = mpsc::channel();
         let (msg_tx, msg_rx) = mpsc::channel();
         let scanning = Arc::new(AtomicBool::new(false));
-        spawn_scanner_worker(
+        let worker_handle = spawn_scanner_worker(
             explicit_pid,
             override_xz,
             cmd_rx,
@@ -304,6 +304,7 @@ impl RadarApp {
         Self {
             cmd_tx,
             msg_rx,
+            worker_handle: Some(worker_handle),
             scanning,
             switch_to_cli,
             snapshot: None,
@@ -322,6 +323,15 @@ impl RadarApp {
         let cmd = format!("/tp @s {x} {y} {z}");
         ctx.copy_text(cmd.clone());
         self.copied_toast = Some((cmd, Instant::now()));
+    }
+}
+
+impl Drop for RadarApp {
+    fn drop(&mut self) {
+        let _ = self.cmd_tx.send(WorkerCmd::Shutdown);
+        if let Some(handle) = self.worker_handle.take() {
+            let _ = handle.join();
+        }
     }
 }
 
@@ -464,7 +474,8 @@ fn draw_mini_radar(
     chests: &[&ChestResult],
 ) {
     let avail_w = ui.available_width().max(260.0);
-    let desired = Vec2::new(avail_w, 220.0);
+    let map_h = (ui.available_height() * 0.52).clamp(290.0, 380.0);
+    let desired = Vec2::new(avail_w, map_h);
     let (response, painter) = ui.allocate_painter(desired, Sense::hover());
     let rect = response.rect;
 
@@ -751,10 +762,9 @@ impl eframe::App for RadarApp {
                                             ui.horizontal_wrapped(|ui| {
                                                 let (fg, bg) = structure_color(&st.structure_type);
                                                 badge(ui, &st.structure_type, fg, bg);
-                                                ui.label(format!("({}, {}, {}) {}", st.center_x, st.center_y, st.center_z, st.span_str));
+                                                ui.label(format!("({}, {}, {})", st.center_x, st.center_y, st.center_z));
                                                 ui.label(egui::RichText::new(format!("{} {} {}", st.dist_str, st.vert_str, st.dir_str)).color(TEXT_MUTED));
                                                 ui.label(egui::RichText::new(format!("Yaw {}", st.yaw_str)).strong().size(13.5).color(CYAN));
-                                                ui.label(egui::RichText::new(format!("Pitch {}", st.pitch_str)).size(12.0).color(TEXT_MUTED));
                                                 if ui.small_button("Copy /tp").clicked() {
                                                     self.copy_tp(ctx, &st.center_x.to_string(), st.center_y, &st.center_z.to_string());
                                                 }

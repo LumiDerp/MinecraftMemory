@@ -50,6 +50,9 @@ You can also switch between modes at runtime: press **`[G]`** inside the CLI to 
 - **`[F]`** — Cycle Chests Filter (`TARGET ITEMS` -> `NON-EMPTY` -> `ALL`)
 - **`[A]`** — Toggle Row Cap (`Top 20` vs `All`)
 - **`[M]`** — Toggle 2D ASCII Mini-Radar
+- **`[↑]`/`[↓]` or `[K]`/`[J]`** — Scroll Up / Down 1 Line
+- **`[PgUp]` / `[PgDn]`** — Scroll Up / Down 1 Page
+- **`[Home]` / `[End]`** — Jump to Top / Bottom
 - **`[C]`** — Clear World Knowledge Cache
 - **`[G]`** — Switch to Native GUI
 - **`[Q]` / `[Esc]`** — Quit Immediately

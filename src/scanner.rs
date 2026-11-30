@@ -2022,15 +2022,21 @@ where
                     })
                     .collect();
 
-                let mut chosen_cfg_idx: Option<usize> = None;
+                let mut hits_by_cfg: HashMap<usize, Vec<(usize, bool, usize)>> = HashMap::new();
                 for (cfg_idx, idx, pos_match, ent_addr) in found_hits {
-                    if chosen_cfg_idx.is_none() {
-                        chosen_cfg_idx = Some(cfg_idx);
-                    }
-                    if Some(cfg_idx) == chosen_cfg_idx {
+                    hits_by_cfg
+                        .entry(cfg_idx)
+                        .or_default()
+                        .push((idx, pos_match, ent_addr));
+                }
+                if let Some((&best_cfg_idx, best_hits)) = hits_by_cfg.iter().max_by_key(|(&cfg_idx, hits)| {
+                    let any_pos_match = hits.iter().any(|(_, pm, _)| *pm);
+                    (any_pos_match, hits.len(), std::cmp::Reverse(cfg_idx))
+                }) {
+                    for &(idx, pos_match, ent_addr) in best_hits {
                         let entry = live_entity_matched
                             .entry(idx)
-                            .or_insert((cfgs[cfg_idx], false, Vec::new()));
+                            .or_insert((cfgs[best_cfg_idx], false, Vec::new()));
                         entry.1 |= pos_match;
                         if !entry.2.contains(&ent_addr) {
                             entry.2.push(ent_addr);
@@ -2698,7 +2704,7 @@ fn is_valid_structure_for_geometry(
         }
         "Village" => elev_y >= 45 && span_x <= 180 && span_z <= 180,
         "Mineshaft" => elev_y <= 55,
-        "Stronghold" => elev_y <= 60 && span_x.max(span_z) >= 60,
+        "Stronghold" => elev_y <= 64 && (span_x.max(span_z) >= 24 || piece_count >= 4),
         _ => true,
     }
 }
@@ -2933,17 +2939,24 @@ where
             }
         }
         let mut depth3_votes: [usize; 3] = [0, 0, 0]; // [Overworld, TheNether, TheEnd]
+        let mut depth4_votes: [usize; 3] = [0, 0, 0];
         let mut shallow_votes: [usize; 3] = [0, 0, 0];
 
-        let record_dim = |path: &str, depth: usize, d3: &mut [usize; 3], sh: &mut [usize; 3]| {
+        let record_dim = |path: &str,
+                          depth: usize,
+                          d3: &mut [usize; 3],
+                          d4: &mut [usize; 3],
+                          sh: &mut [usize; 3]| {
             let idx = match path {
                 "overworld" | "minecraft:overworld" => 0,
                 "the_nether" | "minecraft:the_nether" => 1,
                 "the_end" | "minecraft:the_end" => 2,
                 _ => return,
             };
-            if depth >= 3 {
+            if depth == 3 {
                 d3[idx] += 1;
+            } else if depth > 3 {
+                d4[idx] += 1;
             } else {
                 sh[idx] += 1;
             }
@@ -2959,11 +2972,23 @@ where
             if depth > 0 {
                 if let Some((_ns, path)) = read_identifier_pair(addr, read_slice, oop_cfg, region_idx)
                 {
-                    record_dim(path.as_str(), depth, &mut depth3_votes, &mut shallow_votes);
+                    record_dim(
+                        path.as_str(),
+                        depth,
+                        &mut depth3_votes,
+                        &mut depth4_votes,
+                        &mut shallow_votes,
+                    );
                     continue;
                 }
                 if let Some(s) = read_java_string_content(addr, read_slice, oop_cfg, region_idx) {
-                    record_dim(s.as_str(), depth, &mut depth3_votes, &mut shallow_votes);
+                    record_dim(
+                        s.as_str(),
+                        depth,
+                        &mut depth3_votes,
+                        &mut depth4_votes,
+                        &mut shallow_votes,
+                    );
                     continue;
                 }
             }
@@ -3012,6 +3037,9 @@ where
             }
         };
         if let Some(d) = pick_vote(depth3_votes) {
+            return d;
+        }
+        if let Some(d) = pick_vote(depth4_votes) {
             return d;
         }
         if let Some(d) = pick_vote(shallow_votes) {
@@ -3070,13 +3098,130 @@ where
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn infer_structure_from_traits(
+    pieces: &[RawBlockBox],
+    min_x: i32,
+    min_y: i32,
+    max_x: i32,
+    max_y: i32,
+    min_z: i32,
+    max_z: i32,
+    elev_y: i32,
+    span_x: i32,
+    span_z: i32,
+    piece_count: usize,
+    has_oop: bool,
+    dimension: Dimension,
+    spawners: &[SpawnerResult],
+) -> Option<&'static str> {
+    // 1. Spawner corroboration inside or within 16m of the cluster bounding box
+    for sp in spawners {
+        if sp.y >= min_y - 16
+            && sp.y <= max_y + 16
+            && sp.x >= min_x - 16
+            && sp.x <= max_x + 16
+            && sp.z >= min_z - 16
+            && sp.z <= max_z + 16
+        {
+            if sp.mob_type == "Silverfish" && dimension != Dimension::TheNether {
+                return Some("Stronghold");
+            }
+            if sp.mob_type == "Blaze" && dimension != Dimension::Overworld {
+                return Some("Nether Fortress");
+            }
+        }
+    }
+
+    // 2. Dimension & geometry / piece-shape traits
+    match dimension {
+        Dimension::Overworld | Dimension::Unknown => {
+            if (55..=61).contains(&span_x)
+                && (55..=61).contains(&span_z)
+                && min_y >= 35
+                && max_y <= 65
+            {
+                return Some("Ocean Monument");
+            }
+            if elev_y <= 55 && (span_x.max(span_z) >= 40 || piece_count >= 5) {
+                let max_piece_h = pieces.iter().map(|p| p.max_y - p.min_y).max().unwrap_or(0);
+                if max_piece_h >= 8 && piece_count >= 5 && span_x.max(span_z) >= 35 {
+                    return Some("Stronghold");
+                }
+                return Some("Mineshaft");
+            }
+            let max_piece_h = pieces.iter().map(|p| p.max_y - p.min_y).max().unwrap_or(0);
+            if piece_count <= 2
+                && (20..=22).contains(&span_x)
+                && (20..=22).contains(&span_z)
+                && max_piece_h >= 12
+                && elev_y >= 50
+            {
+                return Some("Desert Temple");
+            }
+            if piece_count == 1
+                && ((span_x == 6 && span_z == 8) || (span_x == 8 && span_z == 6))
+                && (6..=8).contains(&max_piece_h)
+                && (60..=68).contains(&elev_y)
+            {
+                return Some("Witch Hut");
+            }
+            if piece_count <= 2
+                && ((span_x == 6 && span_z == 7) || (span_x == 7 && span_z == 6))
+                && (4..=7).contains(&max_piece_h)
+                && elev_y >= 60
+            {
+                return Some("Igloo");
+            }
+            if piece_count == 1
+                && ((span_x == 11 && span_z == 14) || (span_x == 14 && span_z == 11))
+                && (8..=12).contains(&max_piece_h)
+                && elev_y >= 55
+            {
+                return Some("Jungle Temple");
+            }
+            if piece_count >= 5 && elev_y >= 52 && span_x.max(span_z) >= 35 {
+                return Some("Village");
+            }
+        }
+        Dimension::TheNether => {
+            if piece_count >= 5 && span_x.max(span_z) >= 35 {
+                let narrow_corridors = pieces
+                    .iter()
+                    .filter(|p| {
+                        let dx = p.max_x - p.min_x;
+                        let dz = p.max_z - p.min_z;
+                        (dx <= 5 && dz >= 8) || (dz <= 5 && dx >= 8)
+                    })
+                    .count();
+                if narrow_corridors * 5 >= piece_count * 2 {
+                    return Some("Nether Fortress");
+                }
+            }
+        }
+        Dimension::TheEnd => {
+            if piece_count >= 3 && elev_y >= 48 && span_x.max(span_z) >= 16 {
+                return Some("End City");
+            }
+        }
+    }
+
+    // Only emit Unidentified for genuine multi-piece structures with OOP backing;
+    // discard lone/tiny orphan BlockBoxes so empty coordinates are never reported.
+    if has_oop && piece_count >= 4 && span_x.max(span_z) >= 24 {
+        Some("Structure (Unidentified)")
+    } else {
+        None
+    }
+}
+
 fn select_cluster_structure_name(
     raw_hits: &[(usize, &'static str)],
     elev_y: i32,
     span_x: i32,
     span_z: i32,
     piece_count: usize,
-    has_oop: bool,
+    _has_oop: bool,
     dimension: Dimension,
 ) -> Option<&'static str> {
     let mut sorted = raw_hits.to_vec();
@@ -3110,18 +3255,7 @@ fn select_cluster_structure_name(
         return Some(allowed[0].1);
     }
 
-    if dimension == Dimension::Overworld
-        && elev_y <= 55
-        && (span_x.max(span_z) >= 45 || piece_count >= 5)
-    {
-        return Some("Mineshaft");
-    }
-
-    if raw_hits.is_empty() && has_oop {
-        Some("Structure (Unidentified)")
-    } else {
-        None
-    }
+    None
 }
 
 fn compute_structure_center(
@@ -3308,6 +3442,7 @@ fn find_corroborating_loot_structure(
 fn coalesce_structures<F>(
     raw_boxes: &[RawBlockBox],
     chests: &[ChestResult],
+    spawners: &[SpawnerResult],
     dimension: Dimension,
     read_slice: &F,
     oop_cfg: CompressedOopConfig,
@@ -3463,6 +3598,12 @@ where
                             };
                             if !geom_or_parent {
                                 false
+                            } else if !require_parent
+                                && ci.hits.first().map(|h| h.1).is_some()
+                                && cj.hits.first().map(|h| h.1).is_some()
+                                && ci.hits.first().map(|h| h.1) != cj.hits.first().map(|h| h.1)
+                            {
+                                false
                             } else {
                                 let new_dx = ci.max_x.max(cj.max_x) - ci.min_x.min(cj.min_x);
                                 let new_dz = ci.max_z.max(cj.max_z) - ci.min_z.min(cj.min_z);
@@ -3529,17 +3670,44 @@ where
             dimension,
             chests,
         );
-        let Some(mut name) = loot_override.or_else(|| {
-            select_cluster_structure_name(
-                &cl.hits,
-                elev_y,
-                span_x,
-                span_z,
-                cl.pieces.len(),
-                has_oop,
-                dimension,
-            )
-        }) else {
+        let Some(mut name) = loot_override
+            .or_else(|| {
+                select_cluster_structure_name(
+                    &cl.hits,
+                    elev_y,
+                    span_x,
+                    span_z,
+                    cl.pieces.len(),
+                    has_oop,
+                    dimension,
+                )
+            })
+            .or_else(|| {
+                let has_wrong_dim_hit = !cl.hits.is_empty()
+                    && cl.hits
+                        .iter()
+                        .all(|&(_, n)| !is_structure_allowed_in_dimension(n, dimension));
+                if !has_wrong_dim_hit {
+                    infer_structure_from_traits(
+                        &cl.pieces,
+                        cl.min_x,
+                        cl.min_y,
+                        cl.max_x,
+                        cl.max_y,
+                        cl.min_z,
+                        cl.max_z,
+                        elev_y,
+                        span_x,
+                        span_z,
+                        cl.pieces.len(),
+                        has_oop,
+                        dimension,
+                        spawners,
+                    )
+                } else {
+                    None
+                }
+            }) else {
             continue;
         };
         if is_bastion_name(name) {
@@ -4632,6 +4800,91 @@ where
             })
             .collect();
         discovered.extend(stage_c_entries);
+
+        // Stage D: Cross-region parallel pass over all chunks for any ChestBlockEntity holding
+        // both a `loot_id_by_oop` Identifier and a `bp_by_oop` BlockPos (covers GC-separated BlockPos).
+        let mut loot_filter_bits = [0u64; 1024];
+        #[inline(always)]
+        fn loot_oop_hash16(v: u32) -> usize {
+            ((v ^ (v >> 16)) & 0xFFFF) as usize
+        }
+        for &lo in loot_id_by_oop.keys() {
+            let h = loot_oop_hash16(lo);
+            loot_filter_bits[h >> 6] |= 1u64 << (h & 63);
+        }
+        let spawner_logic_oops: HashSet<u32> = spawner_logic_addrs
+            .iter()
+            .filter_map(|&a| oop_cfg.addr_to_oop(a))
+            .collect();
+        let stage_d_entries: Vec<RawChestEntry> = chunks
+            .par_iter()
+            .flat_map(|(chunk_addr, buf)| {
+                let mut local_entries = Vec::new();
+                let mut seen_objs: HashSet<usize> = HashSet::new();
+                let mut off = 0usize;
+                let limit = buf.len().saturating_sub(4);
+                while off <= limit {
+                    let v = u32::from_le_bytes([buf[off], buf[off + 1], buf[off + 2], buf[off + 3]]);
+                    let h = loot_oop_hash16(v);
+                    if (loot_filter_bits[h >> 6] & (1u64 << (h & 63))) != 0 {
+                        if let Some((lp, ln)) = loot_id_by_oop.get(&v) {
+                            let mut back = 12usize;
+                            while back < 80 {
+                                let Some(h_off) = off.checked_sub(back) else {
+                                    break;
+                                };
+                                if let (Some(m), Some(k)) =
+                                    (read_u64_le(buf, h_off), read_u32_le(buf, h_off + 8))
+                                {
+                                    if is_valid_hotspot_header_at(*chunk_addr + h_off, m, k) {
+                                        let obj_addr = *chunk_addr + h_off;
+                                        if seen_objs.insert(obj_addr) {
+                                            let obj_end = (h_off + 80).min(buf.len());
+                                            let fields = extract_object_oop_fields(&buf[h_off..obj_end]);
+                                            if spawner_logic_oops.is_empty()
+                                                || !fields.iter().any(|o| spawner_logic_oops.contains(o))
+                                            {
+                                                if let Some((oop_pos, bp)) = fields
+                                                    .iter()
+                                                    .find_map(|&o| bp_by_oop.get(&o).map(|&bp| (o, bp)))
+                                                {
+                                                    if !spawner_coords.contains(&(bp.x, bp.y, bp.z))
+                                                        && !is_sectionpos_noise(bp.x, bp.y, bp.z, player)
+                                                    {
+                                                        let ex = [oop_pos, v];
+                                                        let loot_seed = extract_loot_table_seed(
+                                                            &buf[h_off..obj_end],
+                                                            oop_cfg,
+                                                            region_idx,
+                                                            read_slice,
+                                                            &ex,
+                                                        );
+                                                        local_entries.push(RawChestEntry {
+                                                            x: bp.x,
+                                                            y: bp.y,
+                                                            z: bp.z,
+                                                            slots: Vec::new(),
+                                                            loot_path: Some(lp.clone()),
+                                                            loot_name: Some(ln.clone()),
+                                                            loot_seed,
+                                                        });
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        break;
+                                    }
+                                }
+                                back += 4;
+                            }
+                        }
+                    }
+                    off += 4;
+                }
+                local_entries
+            })
+            .collect();
+        discovered.extend(stage_d_entries);
     }
 
     // Stage 1 + Stage 2: Build/reuse PID-cached `item_oop -> ItemInfo` lookup across unique Item OOPs
@@ -5528,10 +5781,11 @@ where
         &region_idx,
     );
 
-    // Step 3B: Structures (dimension-validated + loot-chest correlation + Mineshaft fix)
+    // Step 3B: Structures (dimension-validated + loot-chest correlation + trait inference)
     let structure_results = coalesce_structures(
         &dominant_boxes,
         &chest_results,
+        &spawner_results,
         dimension,
         &cached_read,
         oop_cfg,
@@ -5606,4 +5860,145 @@ pub fn filter_snapshot<'a>(
         .filter(|c| !render_only || c.horiz_dist.map_or(true, |d| d <= limit))
         .collect();
     (spawners, structures, chests)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mk_box(min_x: i32, min_y: i32, min_z: i32, max_x: i32, max_y: i32, max_z: i32) -> RawBlockBox {
+        RawBlockBox {
+            bb_addr: 0x2000_1000,
+            min_x,
+            min_y,
+            min_z,
+            max_x,
+            max_y,
+            max_z,
+            klass_ptr: 0x2010_0000,
+            is_village_core: false,
+            inline_hits: Vec::new(),
+            oop_buf_base: 0,
+            oop_buf: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn test_trait_inference_and_empty_unidentified_rejection() {
+        // 1. Orphan 1-piece BlockBox with no traits must NOT produce "Structure (Unidentified)"
+        let orphan = vec![mk_box(100, 64, 100, 108, 70, 108)];
+        assert_eq!(
+            infer_structure_from_traits(
+                &orphan,
+                100,
+                64,
+                108,
+                70,
+                100,
+                108,
+                64,
+                8,
+                8,
+                1,
+                true,
+                Dimension::Overworld,
+                &[],
+            ),
+            None
+        );
+
+        // 2. 58x58 at Y=39..61 infers Ocean Monument
+        let monument = vec![mk_box(200, 39, 200, 258, 61, 258)];
+        assert_eq!(
+            infer_structure_from_traits(
+                &monument,
+                200,
+                39,
+                258,
+                61,
+                200,
+                258,
+                39,
+                58,
+                58,
+                1,
+                true,
+                Dimension::Overworld,
+                &[],
+            ),
+            Some("Ocean Monument")
+        );
+
+        // 3. Silverfish spawner inside cluster infers Stronghold
+        let sh_spawner = vec![SpawnerResult {
+            mob_type: "Silverfish".to_string(),
+            x: 10,
+            y: 25,
+            z: 10,
+            horiz_dist: Some(10.0),
+            dist_str: "10.0m".to_string(),
+            vert_str: "0".to_string(),
+            dir_str: "S".to_string(),
+            yaw_str: "0.0°".to_string(),
+            pitch_str: "0.0°".to_string(),
+            spawn_delay_ticks: Some(200),
+            timer_str: "10.0s".to_string(),
+        }];
+        let sh_boxes = vec![mk_box(0, 20, 0, 30, 35, 30)];
+        assert_eq!(
+            infer_structure_from_traits(
+                &sh_boxes,
+                0,
+                20,
+                30,
+                35,
+                0,
+                30,
+                20,
+                30,
+                30,
+                3,
+                true,
+                Dimension::Overworld,
+                &sh_spawner,
+            ),
+            Some("Stronghold")
+        );
+
+        // 4. Blaze spawner inside Nether cluster infers Nether Fortress
+        let blaze_spawner = vec![SpawnerResult {
+            mob_type: "Blaze".to_string(),
+            x: 50,
+            y: 60,
+            z: 50,
+            horiz_dist: Some(20.0),
+            dist_str: "20.0m".to_string(),
+            vert_str: "0".to_string(),
+            dir_str: "S".to_string(),
+            yaw_str: "0.0°".to_string(),
+            pitch_str: "0.0°".to_string(),
+            spawn_delay_ticks: Some(200),
+            timer_str: "10.0s".to_string(),
+        }];
+        let nf_boxes = vec![mk_box(40, 50, 40, 80, 70, 80)];
+        assert_eq!(
+            infer_structure_from_traits(
+                &nf_boxes,
+                40,
+                50,
+                80,
+                70,
+                40,
+                80,
+                50,
+                40,
+                40,
+                4,
+                true,
+                Dimension::TheNether,
+                &blaze_spawner,
+            ),
+            Some("Nether Fortress")
+        );
+    }
 }

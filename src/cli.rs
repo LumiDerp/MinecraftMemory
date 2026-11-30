@@ -115,6 +115,10 @@ enum KeyEvent {
     Right,
     Up,
     Down,
+    PageUp,
+    PageDown,
+    Home,
+    End,
     CtrlC,
 }
 
@@ -136,6 +140,10 @@ mod console {
     const VK_TAB: u16 = 0x09;
     const VK_RETURN: u16 = 0x0D;
     const VK_ESCAPE: u16 = 0x1B;
+    const VK_PRIOR: u16 = 0x21;
+    const VK_NEXT: u16 = 0x22;
+    const VK_END: u16 = 0x23;
+    const VK_HOME: u16 = 0x24;
     const VK_LEFT: u16 = 0x25;
     const VK_UP: u16 = 0x26;
     const VK_RIGHT: u16 = 0x27;
@@ -210,8 +218,8 @@ mod console {
                 if self.out_handle != INVALID_HANDLE_VALUE && !self.out_handle.is_null() {
                     let mut info: CONSOLE_SCREEN_BUFFER_INFO = std::mem::zeroed();
                     if GetConsoleScreenBufferInfo(self.out_handle, &mut info) != 0 {
-                        let w = (info.srWindow.Right - info.srWindow.Left + 1).max(60) as usize;
-                        let h = (info.srWindow.Bottom - info.srWindow.Top + 1).max(20) as usize;
+                        let w = (info.srWindow.Right - info.srWindow.Left + 1).max(40) as usize;
+                        let h = (info.srWindow.Bottom - info.srWindow.Top + 1).max(8) as usize;
                         return (w, h);
                     }
                 }
@@ -252,6 +260,10 @@ mod console {
                         VK_RETURN => return Some(KeyEvent::Enter),
                         VK_ESCAPE => return Some(KeyEvent::Esc),
                         VK_TAB => return Some(KeyEvent::Tab),
+                        VK_PRIOR => return Some(KeyEvent::PageUp),
+                        VK_NEXT => return Some(KeyEvent::PageDown),
+                        VK_END => return Some(KeyEvent::End),
+                        VK_HOME => return Some(KeyEvent::Home),
                         VK_LEFT => return Some(KeyEvent::Left),
                         VK_RIGHT => return Some(KeyEvent::Right),
                         VK_UP => return Some(KeyEvent::Up),
@@ -460,7 +472,7 @@ fn spawn_cli_scanner_worker(
     cmd_rx: mpsc::Receiver<WorkerCmd>,
     msg_tx: mpsc::Sender<WorkerMsg>,
     scanning_flag: Arc<AtomicBool>,
-) {
+) -> thread::JoinHandle<()> {
     thread::spawn(move || {
         let mut klass_cache = JvmKlassCache::default();
         let mut knowledge_cache = WorldKnowledgeCache::default();
@@ -494,7 +506,7 @@ fn spawn_cli_scanner_worker(
                 }
             }
         }
-    });
+    })
 }
 
 pub struct CliViewState<'a> {
@@ -634,8 +646,8 @@ fn render_ascii_radar(
     structures: &[&StructureResult],
     chests: &[&ChestResult],
 ) {
-    const W: usize = 37;
-    const H: usize = 11;
+    const W: usize = 55;
+    const H: usize = 17;
     let cx = W / 2;
     let cy = H / 2;
     let mut grid = vec![vec![('·', FG_MUTED); W]; H];
@@ -690,7 +702,7 @@ fn render_ascii_radar(
         "{BOLD}{FG_MUTED}2D ASCII RADAR{RESET} {FG_MUTED}(range ±{:.0}m | {FG_PRIMARY}@{FG_MUTED} You  {FG_VIOLET}S{FG_MUTED} Structure  {FG_ORANGE}B{FG_MUTED} Blaze  {FG_CYAN}F{FG_MUTED} Silverfish  {FG_EMERALD}${FG_MUTED} Chest){RESET}",
         range_blocks
     );
-    let _ = writeln!(out, "                 {FG_MUTED}N (-Z){RESET}");
+    let _ = writeln!(out, "                          {FG_MUTED}N (-Z){RESET}");
     for (row_idx, row) in grid.iter().enumerate() {
         let left_lbl = if row_idx == cy { "W " } else { "  " };
         let right_lbl = if row_idx == cy { " E" } else { "" };
@@ -700,11 +712,46 @@ fn render_ascii_radar(
         }
         let _ = writeln!(out, "{FG_MUTED}{right_lbl}{RESET}");
     }
-    let _ = writeln!(out, "                 {FG_MUTED}S (+Z){RESET}");
+    let _ = writeln!(out, "                          {FG_MUTED}S (+Z){RESET}");
 }
 
-/// Pure terminal frame renderer for live CLI display and unit tests.
-pub fn render_cli_frame(state: &CliViewState<'_>) -> String {
+/// Truncates a line to at most `max_cols` visible characters while preserving ANSI CSI sequences.
+fn truncate_ansi(line: &str, max_cols: usize) -> String {
+    let mut out = String::with_capacity(line.len());
+    let mut visible = 0usize;
+    let mut chars = line.chars().peekable();
+    let mut truncated = false;
+
+    while let Some(ch) = chars.next() {
+        if ch == '\x1b' {
+            out.push(ch);
+            if chars.peek() == Some(&'[') {
+                out.push(chars.next().unwrap());
+                for c in chars.by_ref() {
+                    out.push(c);
+                    if ('@'..='~').contains(&c) {
+                        break;
+                    }
+                }
+            }
+            continue;
+        }
+        if visible >= max_cols {
+            truncated = true;
+            break;
+        }
+        out.push(ch);
+        visible += 1;
+    }
+
+    if truncated {
+        out.push_str(RESET);
+    }
+    out
+}
+
+/// Renders the scrollable body of the CLI frame (header, quota, optional radar, and result panels).
+pub fn render_cli_body(state: &CliViewState<'_>) -> String {
     let width = state.term_width.clamp(78, 160);
     let rule = "─".repeat(width);
     let mut out = String::with_capacity(4096);
@@ -839,8 +886,8 @@ pub fn render_cli_frame(state: &CliViewState<'_>) -> String {
         } else {
             let _ = writeln!(
                 out,
-                "  {DIM}{FG_MUTED}{:<12} {:<20} {:>7} {:>8} {:>4} {:>8} {:>8} {:>8}{RESET}",
-                "MOB", "COORDS (X, Y, Z)", "DIST", "VERT", "DIR", "YAW", "PITCH", "TIMER"
+                "  {DIM}{FG_MUTED}{:<12} {:<20} {:>7} {:>8} {:>4} {:>8} {:>8}{RESET}",
+                "MOB", "COORDS (X, Y, Z)", "DIST", "VERT", "DIR", "YAW", "TIMER"
             );
             for sp in vis_sp.iter().take(cap) {
                 let col = if sp.mob_type == "Blaze" {
@@ -851,14 +898,13 @@ pub fn render_cli_frame(state: &CliViewState<'_>) -> String {
                 let coords = format!("({}, {}, {})", sp.x, sp.y, sp.z);
                 let _ = writeln!(
                     out,
-                    "  {BOLD}{col}{:<12}{RESET} {FG_PRIMARY}{:<20}{RESET} {FG_MUTED}{:>7} {:>8} {:>4}{RESET} {BOLD}{FG_CYAN}{:>8}{RESET} {FG_MUTED}{:>8}{RESET} {FG_GOLD}{:>8}{RESET}",
+                    "  {BOLD}{col}{:<12}{RESET} {FG_PRIMARY}{:<20}{RESET} {FG_MUTED}{:>7} {:>8} {:>4}{RESET} {BOLD}{FG_CYAN}{:>8}{RESET} {FG_GOLD}{:>8}{RESET}",
                     truncate_str(&sp.mob_type, 12),
                     coords,
                     sp.dist_str,
                     sp.vert_str,
                     sp.dir_str,
                     sp.yaw_str,
-                    sp.pitch_str,
                     sp.timer_str,
                 );
             }
@@ -884,23 +930,21 @@ pub fn render_cli_frame(state: &CliViewState<'_>) -> String {
         } else {
             let _ = writeln!(
                 out,
-                "  {DIM}{FG_MUTED}{:<24} {:<20} {:<10} {:>7} {:>8} {:>4} {:>8} {:>8}{RESET}",
-                "STRUCTURE", "COORDS (X, Y, Z)", "SPAN", "DIST", "VERT", "DIR", "YAW", "PITCH"
+                "  {DIM}{FG_MUTED}{:<24} {:<20} {:>7} {:>8} {:>4} {:>8}{RESET}",
+                "STRUCTURE", "COORDS (X, Y, Z)", "DIST", "VERT", "DIR", "YAW"
             );
             for st in vis_st.iter().take(cap) {
                 let col = structure_ansi(&st.structure_type);
                 let coords = format!("({}, {}, {})", st.center_x, st.center_y, st.center_z);
                 let _ = writeln!(
                     out,
-                    "  {BOLD}{col}{:<24}{RESET} {FG_PRIMARY}{:<20}{RESET} {FG_MUTED}{:<10} {:>7} {:>8} {:>4}{RESET} {BOLD}{FG_CYAN}{:>8}{RESET} {FG_MUTED}{:>8}{RESET}",
+                    "  {BOLD}{col}{:<24}{RESET} {FG_PRIMARY}{:<20}{RESET} {FG_MUTED}{:>7} {:>8} {:>4}{RESET} {BOLD}{FG_CYAN}{:>8}{RESET}",
                     truncate_str(&st.structure_type, 24),
                     coords,
-                    truncate_str(&st.span_str, 10),
                     st.dist_str,
                     st.vert_str,
                     st.dir_str,
                     st.yaw_str,
-                    st.pitch_str,
                 );
             }
         }
@@ -947,6 +991,15 @@ pub fn render_cli_frame(state: &CliViewState<'_>) -> String {
         let _ = writeln!(out);
     }
 
+    out
+}
+
+/// Pure terminal frame renderer for live CLI display and unit tests.
+pub fn render_cli_frame(state: &CliViewState<'_>) -> String {
+    let width = state.term_width.clamp(78, 160);
+    let rule = "─".repeat(width);
+    let mut out = render_cli_body(state);
+
     // 6. Footer Hotkey Bar
     let _ = writeln!(out, "{FG_MUTED}{rule}{RESET}");
     let _ = write!(
@@ -963,6 +1016,116 @@ pub fn render_cli_frame(state: &CliViewState<'_>) -> String {
          {BOLD}{FG_CRIMSON}[Q]{RESET}{FG_MUTED} Quit{RESET}"
     );
     out
+}
+
+/// Output of rendering a scrolled CLI viewport that fits within `term_width x term_height`.
+pub struct CliViewportFrame {
+    pub output: String,
+    pub scroll_offset: usize,
+    pub max_scroll: usize,
+    pub body_height: usize,
+}
+
+/// Renders a viewport-sliced CLI frame with a pinned footer so the terminal never overflows
+/// and the top of the frame is always reachable by scrolling.
+pub fn render_cli_viewport(
+    state: &CliViewState<'_>,
+    scroll_offset: usize,
+    term_height: usize,
+) -> CliViewportFrame {
+    let term_w = state.term_width.max(40);
+    let term_h = term_height.max(8);
+    let body = render_cli_body(state);
+    let body_lines: Vec<&str> = body.lines().collect();
+    let total_lines = body_lines.len();
+
+    let single_line_hotkeys = term_w >= 148;
+    let footer_height = if single_line_hotkeys { 2 } else { 3 };
+    let body_height = term_h.saturating_sub(footer_height).max(1);
+    let max_scroll = total_lines.saturating_sub(body_height);
+    let clamped_offset = scroll_offset.min(max_scroll);
+
+    let scroll_badge = if total_lines <= body_height {
+        format!("Lines 1-{total_lines} / {total_lines} • ALL")
+    } else {
+        let start = clamped_offset + 1;
+        let end = (clamped_offset + body_height).min(total_lines);
+        let pos_tag = if clamped_offset == 0 {
+            "TOP".to_string()
+        } else if clamped_offset == max_scroll {
+            "END".to_string()
+        } else {
+            let pct = ((clamped_offset as f64 / max_scroll.max(1) as f64) * 100.0).round() as usize;
+            format!("{pct}%")
+        };
+        format!("Lines {start}-{end} / {total_lines} • {pos_tag}")
+    };
+
+    let badge_visible_len = scroll_badge.chars().count() + 4;
+    let rule_fill = term_w.saturating_sub(badge_visible_len + 3);
+    let rule_line = format!(
+        "{FG_MUTED}─── {FG_CYAN}{BOLD}[{scroll_badge}]{RESET} {FG_MUTED}{}{RESET}",
+        "─".repeat(rule_fill)
+    );
+
+    let mut footer_lines: Vec<String> = Vec::with_capacity(footer_height);
+    footer_lines.push(rule_line);
+    if single_line_hotkeys {
+        footer_lines.push(format!(
+            "{BOLD}{FG_PRIMARY}[Enter/S]{RESET}{FG_MUTED} Scan  \
+             {BOLD}{FG_PRIMARY}[L]{RESET}{FG_MUTED} Live  \
+             {BOLD}{FG_PRIMARY}[1-4]{RESET}{FG_MUTED} View  \
+             {BOLD}{FG_PRIMARY}[R]{RESET}{FG_MUTED} Range  \
+             {BOLD}{FG_PRIMARY}[F]{RESET}{FG_MUTED} Filter  \
+             {BOLD}{FG_PRIMARY}[A]{RESET}{FG_MUTED} Cap  \
+             {BOLD}{FG_PRIMARY}[M]{RESET}{FG_MUTED} Radar  \
+             {BOLD}{FG_PRIMARY}[C]{RESET}{FG_MUTED} Clear  \
+             {BOLD}{FG_CYAN}[↑↓/JK/PgUp/PgDn/Home/End]{RESET}{FG_MUTED} Scroll  \
+             {BOLD}{FG_CYAN}[G]{RESET}{FG_MUTED} GUI  \
+             {BOLD}{FG_CRIMSON}[Q]{RESET}{FG_MUTED} Quit{RESET}"
+        ));
+    } else {
+        footer_lines.push(format!(
+            "{BOLD}{FG_PRIMARY}[Enter/S]{RESET}{FG_MUTED} Scan  \
+             {BOLD}{FG_PRIMARY}[L]{RESET}{FG_MUTED} Live  \
+             {BOLD}{FG_PRIMARY}[1-4]{RESET}{FG_MUTED} View  \
+             {BOLD}{FG_PRIMARY}[R]{RESET}{FG_MUTED} Range  \
+             {BOLD}{FG_PRIMARY}[F]{RESET}{FG_MUTED} Filter  \
+             {BOLD}{FG_PRIMARY}[A]{RESET}{FG_MUTED} Cap  \
+             {BOLD}{FG_PRIMARY}[M]{RESET}{FG_MUTED} Radar  \
+             {BOLD}{FG_PRIMARY}[C]{RESET}{FG_MUTED} Clear{RESET}"
+        ));
+        footer_lines.push(format!(
+            "{BOLD}{FG_CYAN}[↑↓/JK]{RESET}{FG_MUTED} Line  \
+             {BOLD}{FG_CYAN}[PgUp/PgDn]{RESET}{FG_MUTED} Page  \
+             {BOLD}{FG_CYAN}[Home/End]{RESET}{FG_MUTED} Top/End  \
+             {BOLD}{FG_CYAN}[G]{RESET}{FG_MUTED} Switch to GUI  \
+             {BOLD}{FG_CRIMSON}[Q]{RESET}{FG_MUTED} Quit{RESET}"
+        ));
+    }
+
+    let mut output = String::with_capacity(4096);
+    for i in 0..body_height {
+        if let Some(line) = body_lines.get(clamped_offset + i) {
+            output.push_str(&truncate_ansi(line, term_w));
+        }
+        output.push_str("\x1b[K\r\n");
+    }
+    for (idx, fline) in footer_lines.iter().enumerate() {
+        output.push_str(&truncate_ansi(fline, term_w));
+        output.push_str("\x1b[K");
+        if idx + 1 < footer_lines.len() {
+            output.push_str("\r\n");
+        }
+    }
+    output.push_str("\x1b[J");
+
+    CliViewportFrame {
+        output,
+        scroll_offset: clamped_offset,
+        max_scroll,
+        body_height,
+    }
 }
 
 pub fn run_cli(
@@ -993,7 +1156,7 @@ pub fn run_cli(
     let (cmd_tx, cmd_rx) = mpsc::channel();
     let (msg_tx, msg_rx) = mpsc::channel();
     let scanning = Arc::new(AtomicBool::new(false));
-    spawn_cli_scanner_worker(
+    let worker_handle = spawn_cli_scanner_worker(
         explicit_pid,
         override_xz,
         cmd_rx,
@@ -1011,6 +1174,9 @@ pub fn run_cli(
     let mut view_mode = initial_view;
     let mut cap_rows = true;
     let mut show_radar = false;
+    let mut scroll_offset: usize = 0;
+    let mut last_body_height: usize = 20;
+    let mut last_max_scroll: usize = 0;
 
     let mut last_scan_finished = Instant::now();
     let mut scan_started_at = Instant::now();
@@ -1095,18 +1261,22 @@ pub fn run_cli(
                 }
                 KeyEvent::Char('1') => {
                     view_mode = ViewMode::All;
+                    scroll_offset = 0;
                     dirty = true;
                 }
                 KeyEvent::Char('2') => {
                     view_mode = ViewMode::Spawners;
+                    scroll_offset = 0;
                     dirty = true;
                 }
                 KeyEvent::Char('3') => {
                     view_mode = ViewMode::Structures;
+                    scroll_offset = 0;
                     dirty = true;
                 }
                 KeyEvent::Char('4') => {
                     view_mode = ViewMode::Chests;
+                    scroll_offset = 0;
                     dirty = true;
                 }
                 KeyEvent::Char('r') | KeyEvent::Char('R') => {
@@ -1127,6 +1297,33 @@ pub fn run_cli(
                 }
                 KeyEvent::Char('c') | KeyEvent::Char('C') => {
                     let _ = cmd_tx.send(WorkerCmd::ClearCache);
+                    scroll_offset = 0;
+                    dirty = true;
+                }
+                KeyEvent::Up | KeyEvent::Char('k') | KeyEvent::Char('K') => {
+                    scroll_offset = scroll_offset.saturating_sub(1);
+                    dirty = true;
+                }
+                KeyEvent::Down | KeyEvent::Char('j') | KeyEvent::Char('J') => {
+                    scroll_offset = (scroll_offset + 1).min(last_max_scroll);
+                    dirty = true;
+                }
+                KeyEvent::PageUp => {
+                    let step = last_body_height.saturating_sub(2).max(1);
+                    scroll_offset = scroll_offset.saturating_sub(step);
+                    dirty = true;
+                }
+                KeyEvent::PageDown => {
+                    let step = last_body_height.saturating_sub(2).max(1);
+                    scroll_offset = (scroll_offset + step).min(last_max_scroll);
+                    dirty = true;
+                }
+                KeyEvent::Home => {
+                    scroll_offset = 0;
+                    dirty = true;
+                }
+                KeyEvent::End => {
+                    scroll_offset = last_max_scroll;
                     dirty = true;
                 }
                 _ => {}
@@ -1148,8 +1345,11 @@ pub fn run_cli(
                 show_radar,
                 term_width: cur_size.0,
             };
-            let frame = render_cli_frame(&state);
-            print!("\x1b[H\x1b[2J{frame}");
+            let vp = render_cli_viewport(&state, scroll_offset, cur_size.1);
+            scroll_offset = vp.scroll_offset;
+            last_body_height = vp.body_height;
+            last_max_scroll = vp.max_scroll;
+            print!("\x1b[H{}", vp.output);
             let _ = io::stdout().flush();
             dirty = false;
             last_draw = Instant::now();
@@ -1159,5 +1359,6 @@ pub fn run_cli(
     };
 
     let _ = cmd_tx.send(WorkerCmd::Shutdown);
+    let _ = worker_handle.join();
     exit
 }
