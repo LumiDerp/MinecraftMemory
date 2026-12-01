@@ -135,6 +135,7 @@ pub struct StructureResult {
 #[derive(Debug, Clone)]
 pub struct ChestResult {
     pub label: String,
+    pub container_label: String,
     pub is_loot: bool,
     pub loot_type: Option<String>,
     pub has_target_item: bool,
@@ -142,12 +143,27 @@ pub struct ChestResult {
     pub x: f64,
     pub y: i32,
     pub z: f64,
+    pub chunk_x: i32,
+    pub chunk_z: i32,
+    pub rel_x: i32,
+    pub rel_z: i32,
+    pub chunk_str: String,
     pub horiz_dist: Option<f64>,
     pub dist_str: String,
     pub vert_str: String,
     pub dir_str: String,
     pub yaw_str: String,
     pub pitch_str: String,
+}
+
+impl ChestResult {
+    pub fn display_label(&self, show_chest_loot: bool) -> &str {
+        if show_chest_loot {
+            &self.label
+        } else {
+            &self.container_label
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -214,6 +230,64 @@ impl Dimension {
             Dimension::Unknown => "Unknown",
         }
     }
+}
+
+pub const DEFAULT_HOTKEY_VK: u32 = 0x75; // VK_F6
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ScannerOptions {
+    pub hotkey_enabled: bool,
+    pub hotkey_vk: u32,
+    pub is_binding_hotkey: bool,
+    pub scan_chests: bool,
+    pub show_chest_loot: bool,
+    pub important_structures_only: bool,
+}
+
+impl Default for ScannerOptions {
+    fn default() -> Self {
+        Self {
+            hotkey_enabled: true,
+            hotkey_vk: DEFAULT_HOTKEY_VK,
+            is_binding_hotkey: false,
+            scan_chests: true,
+            show_chest_loot: false,
+            important_structures_only: true,
+        }
+    }
+}
+
+/// Returns `true` for MCSR-priority structures: Bastions (all 4 variants + Bastion Remnant),
+/// Nether Fortress, Village, Shipwreck, Desert Temple, and Ruined Portal.
+pub fn is_important_structure(structure_type: &str) -> bool {
+    matches!(
+        structure_type,
+        "Bastion (Treasure)"
+            | "Bastion (Bridge)"
+            | "Bastion (Hoglin Stables)"
+            | "Bastion (Housing)"
+            | "Bastion Remnant"
+            | "Nether Fortress"
+            | "Village"
+            | "Shipwreck"
+            | "Desert Temple"
+            | "Ruined Portal"
+    )
+}
+
+/// Non-destructive display filter for structures (never mutates `WorldKnowledgeCache`).
+pub fn filter_structures<'a>(
+    structures: &[&'a StructureResult],
+    important_only: bool,
+) -> Vec<&'a StructureResult> {
+    if !important_only {
+        return structures.to_vec();
+    }
+    structures
+        .iter()
+        .copied()
+        .filter(|st| is_important_structure(&st.structure_type))
+        .collect()
 }
 
 #[derive(Debug, Clone)]
@@ -542,10 +616,18 @@ struct RawBlockBox {
     oop_buf: Vec<u8>,
 }
 
+#[derive(Clone, Copy)]
+struct SpawnerMobHit {
+    chunk_idx: usize,
+    off: usize,
+    mob_id: &'static str,
+}
+
 struct ChunkScanResult {
     player_boxes: Vec<PlayerBoxCand>,
     abilities_addrs: Vec<usize>,
     spawner_sigs: Vec<usize>,
+    spawner_mob_hits: Vec<SpawnerMobHit>,
     raw_blockboxes: Vec<RawBlockBox>,
     raw_blockpos: Vec<RawBlockPos>,
     arr27_cands: Vec<Arr27Cand>,
@@ -866,6 +948,17 @@ fn decode_u16le_ascii(raw: &[u8]) -> String {
 }
 
 // --- Distance, Compass & F3 Yaw/Pitch Formatting ---
+
+/// Compute Euclidean chunk coordinates `(chunk_x, chunk_z)`, local chunk-relative `(rel_x, rel_z)` in `0..=15`,
+/// and formatted `"C: <chunk_x>, <chunk_z> (<rel_x>, <rel_z>)"`.
+pub fn compute_chunk_coords(x: i32, z: i32) -> (i32, i32, i32, i32, String) {
+    let chunk_x = x.div_euclid(16);
+    let chunk_z = z.div_euclid(16);
+    let rel_x = x.rem_euclid(16);
+    let rel_z = z.rem_euclid(16);
+    let chunk_str = format!("C: {chunk_x}, {chunk_z} ({rel_x}, {rel_z})");
+    (chunk_x, chunk_z, rel_x, rel_z, chunk_str)
+}
 
 /// Compute Minecraft F3 Yaw (`-180°` to `+180°`) from `(px, pz)` toward `(tx, tz)`:
 /// South (`+Z`) = `0°`, West (`-X`) = `+90°`, East (`+X`) = `-90°`, North (`-Z`) = `±180°`.
@@ -1511,6 +1604,7 @@ fn scan_chunk_single_pass(
     cached_box_klass: Option<u32>,
     cached_bb_klass: Option<u32>,
     cached_bp_klass: Option<u32>,
+    scan_chests: bool,
 ) -> ChunkScanResult {
     let mut player_boxes: Vec<PlayerBoxCand> = Vec::new();
     let mut seen_box_offs: HashSet<usize> = HashSet::new();
@@ -1637,13 +1731,21 @@ fn scan_chunk_single_pass(
     }
 
     let spawner_sigs = find_spawner_signatures_in_chunk(chunk_addr, buf);
-    let arr27_cands = find_arr27_in_chunk(chunk_idx, chunk_addr, buf);
-    let loot_str_hits = find_chest_loot_hits_in_chunk(chunk_idx, chunk_addr, buf);
+    let spawner_mob_hits = find_spawner_mob_hits_in_chunk(chunk_idx, buf);
+    let (arr27_cands, loot_str_hits) = if scan_chests {
+        (
+            find_arr27_in_chunk(chunk_idx, chunk_addr, buf),
+            find_chest_loot_hits_in_chunk(chunk_idx, chunk_addr, buf),
+        )
+    } else {
+        (Vec::new(), Vec::new())
+    };
 
     ChunkScanResult {
         player_boxes,
         abilities_addrs,
         spawner_sigs,
+        spawner_mob_hits,
         raw_blockboxes,
         raw_blockpos,
         arr27_cands,
@@ -2116,7 +2218,7 @@ where
             j != i
                 && cj.box_obj_addr != ci.box_obj_addr
                 && ((ci.x - cj.x).powi(2) + (ci.y - cj.y).powi(2) + (ci.z - cj.z).powi(2)).sqrt()
-                    <= 0.05
+                    < 2.0
         });
         let is_live_entity_ref = live_entity_matched.contains_key(&i);
         // Hard rejection of lone 0.6x1.8 Blaze / Zombie / Skeleton mob Boxes!
@@ -2150,7 +2252,7 @@ where
         }
     }
 
-    let mut best_rank: Option<(bool, bool, u32, usize)> = None;
+    let mut best_rank: Option<(bool, bool, bool, u32, usize)> = None;
     let mut best_cand: Option<&PlayerBoxCand> = None;
     let mut best_cfg: Option<CompressedOopConfig> = None;
     let mut best_ent_addrs: Vec<usize> = Vec::new();
@@ -2164,12 +2266,37 @@ where
         let score = (if is_live_entity_ref { 200 } else { 0 })
             + (if has_twin { 100 } else { 0 })
             + (if vec3d_matched.contains(&i) { 50 } else { 0 });
-        let rank = (is_live_entity_ref, entity_pos_match, score, ci.box_obj_addr);
+        // Active ClientPlayerEntity + ServerPlayerEntity twin pair (< 2.0 blocks) beats lone stale post-portal entities
+        let rank = (
+            is_live_entity_ref,
+            has_twin,
+            entity_pos_match,
+            score,
+            ci.box_obj_addr,
+        );
         if best_rank.map_or(true, |r| rank > r) {
             best_rank = Some(rank);
             best_cand = Some(ci);
             best_cfg = live_entry.map(|(c, _, _)| *c);
             best_ent_addrs = live_entry.map_or_else(Vec::new, |(_, _, addrs)| addrs.clone());
+        }
+    }
+
+    // Merge entity addresses of active twin PlayerEntities within < 2.0 blocks of the winning player
+    if let Some(bc) = best_cand {
+        for &(i, _) in &qualified_indices {
+            let ci = &cands[i];
+            let dist =
+                ((ci.x - bc.x).powi(2) + (ci.y - bc.y).powi(2) + (ci.z - bc.z).powi(2)).sqrt();
+            if dist < 2.0 {
+                if let Some((_, _, addrs)) = live_entity_matched.get(&i) {
+                    for &ea in addrs {
+                        if !best_ent_addrs.contains(&ea) {
+                            best_ent_addrs.push(ea);
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -2392,8 +2519,45 @@ fn find_logic_object_header(sub_buf: &[u8], sub_base: usize, sig_addr: usize) ->
     best
 }
 
+fn find_spawner_mob_hits_in_chunk(chunk_idx: usize, buf: &[u8]) -> Vec<SpawnerMobHit> {
+    static U16_BLAZE: OnceLock<Vec<u8>> = OnceLock::new();
+    static U16_SILVERFISH: OnceLock<Vec<u8>> = OnceLock::new();
+    let u16_blaze = U16_BLAZE.get_or_init(|| utf16le_bytes("minecraft:blaze"));
+    let u16_silverfish = U16_SILVERFISH.get_or_init(|| utf16le_bytes("minecraft:silverfish"));
+
+    let mut hits = Vec::new();
+    let specs: [(&[u8], &'static str, bool); 4] = [
+        (b"minecraft:blaze", "blaze", false),
+        (b"minecraft:silverfish", "silverfish", false),
+        (u16_blaze.as_slice(), "blaze", true),
+        (u16_silverfish.as_slice(), "silverfish", true),
+    ];
+
+    for (needle, mob_id, is_u16) in specs {
+        let step = if is_u16 { 2 } else { 1 };
+        for off in memmem::find_iter(buf, needle) {
+            let end = off + needle.len();
+            // Reject compound item IDs like "minecraft:blaze_rod" / "minecraft:blaze_powder"
+            if end + step <= buf.len() {
+                let next_b = buf[end];
+                let next_hi = if is_u16 { buf[end + 1] } else { 0 };
+                if next_hi == 0 && is_ident_byte(next_b) {
+                    continue;
+                }
+            }
+            hits.push(SpawnerMobHit {
+                chunk_idx,
+                off,
+                mob_id,
+            });
+        }
+    }
+    hits
+}
+
 fn bind_and_resolve_spawners<F>(
     raw_sigs: &[usize],
+    spawner_mob_hits: &[SpawnerMobHit],
     chunks: &[(usize, Vec<u8>)],
     read_slice: &F,
     bp_by_bucket: &HashMap<usize, Vec<VerifiedBlockPos>>,
@@ -2422,6 +2586,7 @@ where
 
     let mut bound: Vec<RawSpawnerBound> = Vec::new();
 
+    // Path A: Direct MobSpawnerBlockEntity / MobSpawnerLogic scan (tolerates Fabric/Lithium mixin shifts & idle spawnDelay == 20)
     for sig_addr in sorted_sigs {
         if let Some(&prev) = seen_sigs.last() {
             if sig_addr - prev <= 64 {
@@ -2461,7 +2626,7 @@ where
 
         let logic_obj_addr = find_logic_object_header(&sub_buf, sub_base, sig_addr);
 
-        // 1. Bind 1-to-1 via MobSpawnerBlockEntity OOP pointers to verified BlockPos (cross-region & local)
+        // 1. Bind 1-to-1 via MobSpawnerBlockEntity OOP pointers (offsets +12..+128 to tolerate mixin shifts)
         let mut chosen_bp: Option<VerifiedBlockPos> = None;
         let mut chosen_oop = false;
         let mut best_delta = usize::MAX;
@@ -2470,20 +2635,24 @@ where
             let logic_bytes = oop_logic.to_le_bytes();
             for logic_ref in memmem::find_iter(&sub_buf, &logic_bytes) {
                 let mut back = 12usize;
-                while back <= 64 {
+                while back <= 96 {
                     if let Some(h_off) = logic_ref.checked_sub(back) {
                         if let (Some(m), Some(k)) =
                             (read_u64_le(&sub_buf, h_off), read_u32_le(&sub_buf, h_off + 8))
                         {
-                            if is_valid_hotspot_header_at(sub_base + h_off, m, k) {
-                                let be_end = (h_off + 96).min(sub_buf.len());
+                            if k >= 0x0001_0000
+                                && is_valid_hotspot_header_at(sub_base + h_off, m, k)
+                            {
+                                let be_end = (h_off + 128).min(sub_buf.len());
                                 for f_oop in extract_object_oop_fields(&sub_buf[h_off..be_end]) {
                                     if let Some(&bp) = bp_by_oop.get(&f_oop) {
-                                        let d = bp.pos_obj_addr.abs_diff(sig_addr);
-                                        if !chosen_oop || d < best_delta {
-                                            chosen_bp = Some(bp);
-                                            chosen_oop = true;
-                                            best_delta = d;
+                                        if (0..=255).contains(&bp.y) {
+                                            let d = bp.pos_obj_addr.abs_diff(sig_addr);
+                                            if !chosen_oop || d < best_delta {
+                                                chosen_bp = Some(bp);
+                                                chosen_oop = true;
+                                                best_delta = d;
+                                            }
                                         }
                                     }
                                 }
@@ -2505,7 +2674,9 @@ where
                         if let (Some(m), Some(k)) =
                             (read_u64_le(&sub_buf, h_off), read_u32_le(&sub_buf, h_off + 8))
                         {
-                            if is_valid_hotspot_header_at(sub_base + h_off, m, k) {
+                            if k >= 0x0001_0000
+                                && is_valid_hotspot_header_at(sub_base + h_off, m, k)
+                            {
                                 let be_end = (h_off + 128).min(sub_buf.len());
                                 let mut f_off = h_off + 16;
                                 while f_off + 8 <= be_end {
@@ -2588,6 +2759,132 @@ where
             is_oop: chosen_oop,
             delta: best_delta,
         });
+    }
+
+    // Path B: "minecraft:blaze" / "minecraft:silverfish" TLAB Proximity Anchor (±16,384 bytes)
+    // Walks back-references (byte[]/char[] -> String -> CompoundTag/MobSpawnerEntry -> MobSpawnerLogic -> MobSpawnerBlockEntity)
+    // so spawners with shifted Fabric/Lithium mixin layouts or idle spawnDelay == 20 are caught on Scan 1.
+    const PATH_B_TLAB_RADIUS: usize = 16_384;
+    for hit in spawner_mob_hits {
+        let (c_addr, ref buf) = chunks[hit.chunk_idx];
+        let hit_addr = c_addr + hit.off;
+        let win_s = hit.off.saturating_sub(PATH_B_TLAB_RADIUS);
+        let win_e = (hit.off + PATH_B_TLAB_RADIUS).min(buf.len());
+        let win = &buf[win_s..win_e];
+        let win_base = c_addr + win_s;
+
+        // 1. Find the backing array header for the mob ID string
+        let mut seed_oops: Vec<u32> = Vec::new();
+        let mut back = 16usize;
+        while back <= 40 {
+            if let Some(arr_hdr) = hit.off.checked_sub(back) {
+                if let (Some(m), Some(k)) =
+                    (read_u64_le(buf, arr_hdr), read_u32_le(buf, arr_hdr + 8))
+                {
+                    if is_valid_hotspot_header_at(c_addr + arr_hdr, m, k) {
+                        if let Some(aoop) = oop_cfg.addr_to_oop(c_addr + arr_hdr) {
+                            seed_oops.push(aoop);
+                        }
+                        break;
+                    }
+                }
+            }
+            back += 4;
+        }
+        if seed_oops.is_empty() {
+            continue;
+        }
+
+        // 2. Walk up to 5 hops of OOP back-references within the ±16,384B TLAB window
+        let mut frontier: Vec<u32> = seed_oops;
+        let mut visited_oops: HashSet<u32> = frontier.iter().copied().collect();
+        let mut path_b_bp: Option<VerifiedBlockPos> = None;
+        let mut path_b_delay: Option<i32> = None;
+        let mut path_b_delta: usize = usize::MAX;
+
+        for hop in 0..5usize {
+            if frontier.is_empty() || path_b_bp.is_some() {
+                break;
+            }
+            let mut next_frontier: Vec<u32> = Vec::new();
+            for &cur_oop in &frontier {
+                let needle = cur_oop.to_le_bytes();
+                for ref_off in memmem::find_iter(win, &needle) {
+                    let mut ob = 12usize;
+                    while ob <= 96 {
+                        let Some(h_off) = ref_off.checked_sub(ob) else {
+                            break;
+                        };
+                        if let (Some(m), Some(k)) =
+                            (read_u64_le(win, h_off), read_u32_le(win, h_off + 8))
+                        {
+                            let obj_addr = win_base + h_off;
+                            if k >= 0x0001_0000 && is_valid_hotspot_header_at(obj_addr, m, k) {
+                                let obj_end = (h_off + 128).min(win.len());
+                                let obj_slice = &win[h_off..obj_end];
+                                // Extract spawnDelay if this object looks like MobSpawnerLogic (has 200 and 800)
+                                if path_b_delay.is_none() {
+                                    let mut has_200 = false;
+                                    let mut has_800 = false;
+                                    let mut cand_delay: Option<i32> = None;
+                                    let mut io = 12usize;
+                                    while io + 4 <= obj_slice.len().min(96) {
+                                        if let Some(iv) = read_i32_le(obj_slice, io) {
+                                            if iv == 200 {
+                                                has_200 = true;
+                                            } else if iv == 800 {
+                                                has_800 = true;
+                                            } else if (1..=800).contains(&iv)
+                                                && !matches!(iv, 4 | 6 | 16)
+                                                && cand_delay.is_none()
+                                            {
+                                                cand_delay = Some(iv);
+                                            }
+                                        }
+                                        io += 4;
+                                    }
+                                    if has_200 && has_800 {
+                                        path_b_delay = cand_delay.or(Some(20));
+                                    }
+                                }
+                                // Check if this owning object is a MobSpawnerBlockEntity pointing to a verified BlockPos (y in 0..=255)
+                                if hop >= 1 {
+                                    for f_oop in extract_object_oop_fields(obj_slice) {
+                                        if let Some(&bp) = bp_by_oop.get(&f_oop) {
+                                            if (0..=255).contains(&bp.y) {
+                                                let d = bp.pos_obj_addr.abs_diff(hit_addr);
+                                                if d < path_b_delta {
+                                                    path_b_bp = Some(bp);
+                                                    path_b_delta = d;
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                if let Some(parent_oop) = oop_cfg.addr_to_oop(obj_addr) {
+                                    if visited_oops.insert(parent_oop) && next_frontier.len() < 32 {
+                                        next_frontier.push(parent_oop);
+                                    }
+                                }
+                                break;
+                            }
+                        }
+                        ob += 4;
+                    }
+                }
+            }
+            frontier = next_frontier;
+        }
+
+        if let Some(bp) = path_b_bp {
+            bound.push(RawSpawnerBound {
+                bp,
+                mob_id: hit.mob_id.to_string(),
+                spawn_delay: path_b_delay,
+                is_oop: true,
+                delta: path_b_delta,
+            });
+        }
     }
 
     // Deduplicate identical BlockPos keeping highest-confidence OOP binding first
@@ -2909,6 +3206,160 @@ fn is_structure_allowed_in_dimension(name: &str, dim: Dimension) -> bool {
     }
 }
 
+#[derive(Debug, Clone, Copy)]
+pub struct PlayerEntityCandidate {
+    pub x: f64,
+    pub y: f64,
+    pub z: f64,
+    pub removed: bool,
+    pub is_client: bool,
+    pub dimension: Dimension,
+}
+
+/// Select the active player's dimension while discarding `Entity.removed == true` stale entities
+/// and preferring `ClientPlayerEntity` or `ServerPlayerEntity` paired within `< 2.0` blocks of it.
+pub fn select_active_player_dimension(cands: &[PlayerEntityCandidate]) -> Dimension {
+    let active: Vec<&PlayerEntityCandidate> = cands
+        .iter()
+        .filter(|c| !c.removed && c.dimension != Dimension::Unknown)
+        .collect();
+    if active.is_empty() {
+        return Dimension::Unknown;
+    }
+    if let Some(client) = active.iter().find(|c| c.is_client) {
+        return client.dimension;
+    }
+    // Prefer an entity that has a twin within < 2.0 blocks
+    for (i, a) in active.iter().enumerate() {
+        let has_twin = active.iter().enumerate().any(|(j, b)| {
+            j != i
+                && ((a.x - b.x).powi(2) + (a.y - b.y).powi(2) + (a.z - b.z).powi(2)).sqrt() < 2.0
+        });
+        if has_twin {
+            return a.dimension;
+        }
+    }
+    active[0].dimension
+}
+
+/// Inspect a `net.minecraft.world.dimension.DimensionType` object for Nether physical signatures:
+/// `coordinateScale: f64 == 8.0` (exact IEEE-754) or `ultrawarm: bool` + `hasCeiling: bool` + `logicalHeight == 128`.
+fn classify_dimension_type_obj(dt_addr: usize, dt_bytes: &[u8]) -> Option<Dimension> {
+    if dt_bytes.len() < 24 {
+        return None;
+    }
+    let (m, k) = (read_u64_le(dt_bytes, 0)?, read_u32_le(dt_bytes, 8)?);
+    if !is_valid_hotspot_header_at(dt_addr, m, k) {
+        return None;
+    }
+    // Skip arrays
+    if let Some(arr_len) = read_i32_le(dt_bytes, 12) {
+        if (16..=65_536).contains(&arr_len) {
+            return None;
+        }
+    }
+    let mut off = 12usize;
+    while off + 8 <= dt_bytes.len().min(96) {
+        if let Some(val) = read_f64_le(dt_bytes, off) {
+            if val == 8.0_f64 {
+                return Some(Dimension::TheNether);
+            }
+        }
+        off += 4;
+    }
+    None
+}
+
+fn dim_from_identifier_path(path: &str) -> Option<Dimension> {
+    match path {
+        "overworld" | "minecraft:overworld" => Some(Dimension::Overworld),
+        "the_nether" | "minecraft:the_nether" => Some(Dimension::TheNether),
+        "the_end" | "minecraft:the_end" => Some(Dimension::TheEnd),
+        _ => None,
+    }
+}
+
+/// Inspect a `World` object directly (`World.registryKey` and `World.dimension` (`DimensionType`))
+/// without recursing into `IntegratedServer.worlds`.
+fn read_world_dimension_direct<F>(
+    world_addr: usize,
+    read_slice: &F,
+    oop_cfg: CompressedOopConfig,
+    region_idx: &RegionAddressIndex,
+) -> Option<(Dimension, u32)>
+where
+    F: Fn(usize, usize) -> Option<Vec<u8>>,
+{
+    if !region_idx.contains(world_addr, 24) {
+        return None;
+    }
+    let world_bytes = read_slice(world_addr, 384)?;
+    // Skip arrays (e.g., PlayerInventory Object[36])
+    if let Some(arr_len) = read_i32_le(&world_bytes, 12) {
+        if (9..=4096).contains(&arr_len) {
+            let looks_like_oop_arr = (0..4).all(|s| {
+                let o = read_u32_le(&world_bytes, 16 + s * 4).unwrap_or(0);
+                o == 0 || region_idx.resolve_oop(o, oop_cfg, 16).is_some()
+            });
+            if looks_like_oop_arr {
+                return None;
+            }
+        }
+    }
+
+    let mut best: Option<(Dimension, u32)> = None;
+    let mut seen_children: HashSet<usize> = HashSet::new();
+
+    for oop in extract_object_oop_fields(&world_bytes) {
+        let Some(child_addr) = region_idx.resolve_oop(oop, oop_cfg, 24) else {
+            continue;
+        };
+        if !seen_children.insert(child_addr) {
+            continue;
+        }
+        let Some(child_bytes) = read_slice(child_addr, 96) else {
+            continue;
+        };
+
+        // Cross-check 1: World.dimension (DimensionType) -> coordinateScale == 8.0 => The Nether
+        if let Some(Dimension::TheNether) = classify_dimension_type_obj(child_addr, &child_bytes) {
+            return Some((Dimension::TheNether, 12));
+        }
+
+        // Cross-check 2: World.registryKey (RegistryKey<World>) -> registry("dimension") + value("overworld"|"the_nether"|"the_end")
+        let mut has_dim_registry = false;
+        let mut key_dim: Option<Dimension> = None;
+        for rk_oop in extract_object_oop_fields(&child_bytes[..child_bytes.len().min(48)]) {
+            let Some(id_addr) = region_idx.resolve_oop(rk_oop, oop_cfg, 24) else {
+                continue;
+            };
+            if let Some((_ns, path)) = read_identifier_pair(id_addr, read_slice, oop_cfg, region_idx)
+            {
+                if path == "dimension" {
+                    has_dim_registry = true;
+                } else if let Some(d) = dim_from_identifier_path(&path) {
+                    key_dim = Some(d);
+                }
+            } else if let Some(s) = read_java_string_content(id_addr, read_slice, oop_cfg, region_idx)
+            {
+                if s == "dimension" || s == "minecraft:dimension" {
+                    has_dim_registry = true;
+                } else if let Some(d) = dim_from_identifier_path(&s) {
+                    key_dim = Some(d);
+                }
+            }
+        }
+        if let Some(d) = key_dim {
+            let weight = if has_dim_registry { 8 } else { 4 };
+            if best.map_or(true, |(_, bw)| weight > bw) {
+                best = Some((d, weight));
+            }
+        }
+    }
+
+    best
+}
+
 fn detect_active_dimension<F>(
     player_entity_addrs: &[usize],
     dominant_boxes: &[RawBlockBox],
@@ -2920,98 +3371,68 @@ fn detect_active_dimension<F>(
 where
     F: Fn(usize, usize) -> Option<Vec<u8>>,
 {
-    // Primary: PlayerEntity -> World -> RegistryKey<World> -> Identifier("minecraft", "overworld" | "the_nether" | "the_end")
-    // Note: ServerPlayerEntity also has `spawnPointDimension` (RegistryKey<World>) directly at depth 1->2,
-    // which is usually `overworld` even when the player is in The Nether. We therefore collect matches by
-    // BFS depth and always prefer depth 3 (`PlayerEntity -> World -> RegistryKey -> Identifier`).
+    // Primary: Strictly follow active PlayerEntity -> World -> { DimensionType, RegistryKey<World> }.
+    // Never traverses IntegratedServer.worlds and never picks a standalone ServerWorld in heap order.
     if !player_entity_addrs.is_empty() {
-        let mut visited: HashSet<usize> = HashSet::new();
-        let mut queue: Vec<(usize, usize)> = Vec::new();
-        for &ea in player_entity_addrs {
-            if ea > 0 && visited.insert(ea) {
-                queue.push((ea, 0));
-            }
-        }
-        let mut depth3_votes: [usize; 3] = [0, 0, 0]; // [Overworld, TheNether, TheEnd]
-        let mut shallow_votes: [usize; 3] = [0, 0, 0];
+        let mut world_votes: [u32; 3] = [0, 0, 0]; // [Overworld, TheNether, TheEnd]
+        let mut shallow_votes: [u32; 3] = [0, 0, 0];
 
-        let record_dim = |path: &str, depth: usize, d3: &mut [usize; 3], sh: &mut [usize; 3]| {
-            let idx = match path {
-                "overworld" | "minecraft:overworld" => 0,
-                "the_nether" | "minecraft:the_nether" => 1,
-                "the_end" | "minecraft:the_end" => 2,
-                _ => return,
-            };
-            if depth >= 3 {
-                d3[idx] += 1;
-            } else {
-                sh[idx] += 1;
-            }
+        let add_vote = |d: Dimension, w: u32, votes: &mut [u32; 3]| match d {
+            Dimension::Overworld => votes[0] += w,
+            Dimension::TheNether => votes[1] += w,
+            Dimension::TheEnd => votes[2] += w,
+            Dimension::Unknown => {}
         };
 
-        let mut q_idx = 0usize;
-        while q_idx < queue.len() && visited.len() <= 512 {
-            let (addr, depth) = queue[q_idx];
-            q_idx += 1;
-            if !region_idx.contains(addr, 24) {
+        for &ea in player_entity_addrs {
+            if ea == 0 || !region_idx.contains(ea, 24) {
                 continue;
             }
-            if depth > 0 {
-                if let Some((_ns, path)) = read_identifier_pair(addr, read_slice, oop_cfg, region_idx)
-                {
-                    record_dim(path.as_str(), depth, &mut depth3_votes, &mut shallow_votes);
-                    continue;
-                }
-                if let Some(s) = read_java_string_content(addr, read_slice, oop_cfg, region_idx) {
-                    record_dim(s.as_str(), depth, &mut depth3_votes, &mut shallow_votes);
-                    continue;
-                }
-            }
-            if depth >= 4 {
-                continue;
-            }
-            let read_len = if depth <= 1 { 512 } else { 256 };
-            let Some(obj_bytes) = read_slice(addr, read_len) else {
+            let Some(ent_bytes) = read_slice(ea, 512) else {
                 continue;
             };
-            // Skip large object arrays (e.g. PlayerInventory Object[36]) so BFS stays focused on World
-            if let Some(arr_len) = read_i32_le(&obj_bytes, 12) {
-                if (9..=4096).contains(&arr_len) {
-                    let looks_like_oop_arr = (0..4).all(|s| {
-                        let o = read_u32_le(&obj_bytes, 16 + s * 4).unwrap_or(0);
-                        o == 0 || region_idx.resolve_oop(o, oop_cfg, 16).is_some()
-                    });
-                    if looks_like_oop_arr {
-                        continue;
+            let mut seen_d1: HashSet<usize> = HashSet::new();
+            for oop in extract_object_oop_fields(&ent_bytes) {
+                let Some(d1_addr) = region_idx.resolve_oop(oop, oop_cfg, 24) else {
+                    continue;
+                };
+                if !seen_d1.insert(d1_addr) {
+                    continue;
+                }
+                // Direct PlayerEntity -> World inspection (DimensionType + RegistryKey)
+                if let Some((dim, w)) =
+                    read_world_dimension_direct(d1_addr, read_slice, oop_cfg, region_idx)
+                {
+                    add_vote(dim, w, &mut world_votes);
+                    continue;
+                }
+                // Shallow fallback (e.g., direct Identifier on simplified synthetic PlayerEntity)
+                if let Some((_ns, path)) =
+                    read_identifier_pair(d1_addr, read_slice, oop_cfg, region_idx)
+                {
+                    if let Some(d) = dim_from_identifier_path(&path) {
+                        add_vote(d, 1, &mut shallow_votes);
                     }
                 }
             }
-            for oop in extract_object_oop_fields(&obj_bytes) {
-                let Some(child_addr) = region_idx.resolve_oop(oop, oop_cfg, 24) else {
-                    continue;
-                };
-                if visited.insert(child_addr) {
-                    queue.push((child_addr, depth + 1));
-                }
-            }
         }
 
-        let pick_vote = |v: [usize; 3]| -> Option<Dimension> {
+        let pick_vote = |v: [u32; 3]| -> Option<Dimension> {
             let total = v[0] + v[1] + v[2];
             if total == 0 {
                 return None;
             }
-            if v[1] > v[0] && v[1] >= v[2] {
+            if v[1] >= v[0] && v[1] >= v[2] && v[1] > 0 {
                 Some(Dimension::TheNether)
             } else if v[2] > v[0] && v[2] > v[1] {
                 Some(Dimension::TheEnd)
-            } else if v[0] >= v[1] && v[0] >= v[2] {
+            } else if v[0] > 0 {
                 Some(Dimension::Overworld)
             } else {
                 None
             }
         };
-        if let Some(d) = pick_vote(depth3_votes) {
+        if let Some(d) = pick_vote(world_votes) {
             return d;
         }
         if let Some(d) = pick_vote(shallow_votes) {
@@ -4236,6 +4657,7 @@ fn classify_chests_from_verified_blockpos<F>(
     oop_cfg: CompressedOopConfig,
     region_idx: &RegionAddressIndex,
     player: Option<&PlayerPosition>,
+    show_chest_loot: bool,
 ) -> Vec<ChestResult>
 where
     F: Fn(usize, usize) -> Option<Vec<u8>> + Sync,
@@ -4422,6 +4844,18 @@ where
                             if !spawner_coords.contains(&(bp.x, bp.y, bp.z))
                                 && !is_sectionpos_noise(bp.x, bp.y, bp.z, player)
                             {
+                                if !show_chest_loot {
+                                    local_entries.push(RawChestEntry {
+                                        x: bp.x,
+                                        y: bp.y,
+                                        z: bp.z,
+                                        slots: Vec::new(),
+                                        loot_path: None,
+                                        loot_name: loot_name.clone(),
+                                        loot_seed: None,
+                                    });
+                                    break;
+                                }
                                 let slots = raw_slots_opt.get_or_insert_with(|| {
                                     let mut s = Vec::new();
                                     if cand.hdr_off + 124 <= buf.len() {
@@ -4509,6 +4943,18 @@ where
                                         if !spawner_coords.contains(&(bp.x, bp.y, bp.z))
                                             && !is_sectionpos_noise(bp.x, bp.y, bp.z, player)
                                         {
+                                            if !show_chest_loot {
+                                                local_entries.push(RawChestEntry {
+                                                    x: bp.x,
+                                                    y: bp.y,
+                                                    z: bp.z,
+                                                    slots: Vec::new(),
+                                                    loot_path: None,
+                                                    loot_name: None,
+                                                    loot_seed: None,
+                                                });
+                                                break;
+                                            }
                                             let slots = raw_slots_opt.get_or_insert_with(|| {
                                                 let mut s = Vec::new();
                                                 if cand.hdr_off + 124 <= buf.len() {
@@ -4603,20 +5049,25 @@ where
                                             .get(&o)
                                             .map(|(lp, ln)| (o, lp.clone(), ln.clone()))
                                     }) {
-                                        let ex = [oop_pos, loot_oop];
-                                        let loot_seed = extract_loot_table_seed(
-                                            &buf[h_off..obj_end],
-                                            oop_cfg,
-                                            region_idx,
-                                            read_slice,
-                                            &ex,
-                                        );
+                                        let (loot_path, loot_seed) = if show_chest_loot {
+                                            let ex = [oop_pos, loot_oop];
+                                            let seed = extract_loot_table_seed(
+                                                &buf[h_off..obj_end],
+                                                oop_cfg,
+                                                region_idx,
+                                                read_slice,
+                                                &ex,
+                                            );
+                                            (Some(lp), seed)
+                                        } else {
+                                            (None, None)
+                                        };
                                         local_entries.push(RawChestEntry {
                                             x: bp.x,
                                             y: bp.y,
                                             z: bp.z,
                                             slots: Vec::new(),
-                                            loot_path: Some(lp),
+                                            loot_path,
                                             loot_name: Some(ln),
                                             loot_seed,
                                         });
@@ -4634,50 +5085,52 @@ where
         discovered.extend(stage_c_entries);
     }
 
-    // Stage 1 + Stage 2: Build/reuse PID-cached `item_oop -> ItemInfo` lookup across unique Item OOPs
-    let mut negative_misses: HashSet<u32> = HashSet::new();
-    let mut unresolved_for_registry: Vec<u32> = Vec::new();
-    for entry in &discovered {
-        for slot in &entry.slots {
-            let mut slot_resolved = false;
-            for &oop in &slot.candidate_item_oops {
-                if item_registry.contains_key(&oop) {
-                    slot_resolved = true;
-                    break;
-                }
-                if !negative_misses.contains(&oop) {
-                    if let Some(name) =
-                        resolve_item_oop_forward(oop, read_slice, oop_cfg, region_idx)
-                    {
-                        item_registry.insert(oop, name);
+    // Stage 1 + Stage 2: Build/reuse PID-cached `item_oop -> ItemInfo` lookup only when reading loot
+    if show_chest_loot {
+        let mut negative_misses: HashSet<u32> = HashSet::new();
+        let mut unresolved_for_registry: Vec<u32> = Vec::new();
+        for entry in &discovered {
+            for slot in &entry.slots {
+                let mut slot_resolved = false;
+                for &oop in &slot.candidate_item_oops {
+                    if item_registry.contains_key(&oop) {
                         slot_resolved = true;
                         break;
-                    } else {
-                        negative_misses.insert(oop);
+                    }
+                    if !negative_misses.contains(&oop) {
+                        if let Some(name) =
+                            resolve_item_oop_forward(oop, read_slice, oop_cfg, region_idx)
+                        {
+                            item_registry.insert(oop, name);
+                            slot_resolved = true;
+                            break;
+                        } else {
+                            negative_misses.insert(oop);
+                        }
                     }
                 }
-            }
-            if !slot_resolved {
-                for &oop in &slot.candidate_item_oops {
-                    if !item_registry.contains_key(&oop) {
-                        unresolved_for_registry.push(oop);
+                if !slot_resolved {
+                    for &oop in &slot.candidate_item_oops {
+                        if !item_registry.contains_key(&oop) {
+                            unresolved_for_registry.push(oop);
+                        }
                     }
                 }
             }
         }
-    }
-    unresolved_for_registry.sort_unstable();
-    unresolved_for_registry.dedup();
-    if !unresolved_for_registry.is_empty() {
-        let reg_map = resolve_item_oops_via_registry(
-            &unresolved_for_registry,
-            chunks,
-            read_slice,
-            oop_cfg,
-            region_idx,
-        );
-        for (oop, name) in reg_map {
-            item_registry.insert(oop, name);
+        unresolved_for_registry.sort_unstable();
+        unresolved_for_registry.dedup();
+        if !unresolved_for_registry.is_empty() {
+            let reg_map = resolve_item_oops_via_registry(
+                &unresolved_for_registry,
+                chunks,
+                read_slice,
+                oop_cfg,
+                region_idx,
+            );
+            for (oop, name) in reg_map {
+                item_registry.insert(oop, name);
+            }
         }
     }
 
@@ -4706,18 +5159,20 @@ where
     let mut deduped: HashMap<(i32, i32, i32), ChestCand> = HashMap::new();
     for entry in discovered {
         let mut items: HashMap<String, i32> = HashMap::new();
-        for slot in &entry.slots {
-            for &oop in &slot.candidate_item_oops {
-                if let Some(name) = item_registry.get(&oop) {
-                    *items.entry(name.clone()).or_insert(0) += slot.count;
-                    break;
+        if show_chest_loot {
+            for slot in &entry.slots {
+                for &oop in &slot.candidate_item_oops {
+                    if let Some(name) = item_registry.get(&oop) {
+                        *items.entry(name.clone()).or_insert(0) += slot.count;
+                        break;
+                    }
                 }
             }
-        }
-        if items.is_empty() {
-            if let (Some(ref lp), Some(seed)) = (&entry.loot_path, entry.loot_seed) {
-                if let Some(gen_items) = generate_loot_items(lp, seed) {
-                    items = gen_items;
+            if items.is_empty() {
+                if let (Some(ref lp), Some(seed)) = (&entry.loot_path, entry.loot_seed) {
+                    if let Some(gen_items) = generate_loot_items(lp, seed) {
+                        items = gen_items;
+                    }
                 }
             }
         }
@@ -4778,26 +5233,45 @@ where
             }
 
             let loot_type = a.loot_name.clone().or_else(|| b.loot_name.clone());
+            let is_non_empty = !combined_items.is_empty() || loot_type.is_some();
             let (s, has_tgt) = format_items_summary(&combined_items);
+            let container_label = if let Some(ref ln) = loot_type {
+                format!("Unopened Chest ({ln})")
+            } else {
+                "Double Chest".to_string()
+            };
             let (label, is_loot, has_target_item) = if has_tgt {
-                (format!("Double Chest: {s}"), is_loot_opt(&loot_type), true)
+                let prefix = if let Some(ref ln) = loot_type {
+                    format!("Unopened ({ln})")
+                } else {
+                    "Double Chest".to_string()
+                };
+                (format!("{prefix}: {s}"), is_loot_opt(&loot_type), true)
             } else if let Some(ref ln) = loot_type {
                 (format!("Unopened Chest ({ln})"), true, false)
             } else {
-                continue;
+                ("Double Chest".to_string(), false, false)
             };
 
+            let (chunk_x, chunk_z, rel_x, rel_z, chunk_str) =
+                compute_chunk_coords(mx.floor() as i32, mz.floor() as i32);
             let (horiz, d_s, v_s, dir_s, yaw_s, pitch_s) =
                 vector_or_blank(player, mx + 0.5, a.y as f64, mz + 0.5);
             results.push(ChestResult {
                 label,
+                container_label,
                 is_loot,
                 loot_type,
                 has_target_item,
-                is_non_empty: true,
+                is_non_empty,
                 x: mx,
                 y: a.y,
                 z: mz,
+                chunk_x,
+                chunk_z,
+                rel_x,
+                rel_z,
+                chunk_str,
                 horiz_dist: horiz,
                 dist_str: d_s,
                 vert_str: v_s,
@@ -4809,26 +5283,45 @@ where
             used[i] = true;
             let a = &singles[i];
             let loot_type = a.loot_name.clone();
+            let is_non_empty = !a.items.is_empty() || loot_type.is_some();
             let (s, has_tgt) = format_items_summary(&a.items);
+            let container_label = if let Some(ref ln) = loot_type {
+                format!("Unopened Chest ({ln})")
+            } else {
+                "Chest".to_string()
+            };
             let (label, is_loot, has_target_item) = if has_tgt {
-                (format!("Chest: {s}"), loot_type.is_some(), true)
+                let prefix = if let Some(ref ln) = loot_type {
+                    format!("Unopened ({ln})")
+                } else {
+                    "Chest".to_string()
+                };
+                (format!("{prefix}: {s}"), loot_type.is_some(), true)
             } else if let Some(ref ln) = loot_type {
                 (format!("Unopened Chest ({ln})"), true, false)
             } else {
-                continue;
+                ("Chest".to_string(), false, false)
             };
 
+            let (chunk_x, chunk_z, rel_x, rel_z, chunk_str) =
+                compute_chunk_coords(a.x, a.z);
             let (horiz, d_s, v_s, dir_s, yaw_s, pitch_s) =
                 vector_or_blank(player, a.x as f64 + 0.5, a.y as f64, a.z as f64 + 0.5);
             results.push(ChestResult {
                 label,
+                container_label,
                 is_loot,
                 loot_type,
                 has_target_item,
-                is_non_empty: true,
+                is_non_empty,
                 x: a.x as f64,
                 y: a.y,
                 z: a.z as f64,
+                chunk_x,
+                chunk_z,
+                rel_x,
+                rel_z,
+                chunk_str,
                 horiz_dist: horiz,
                 dist_str: d_s,
                 vert_str: v_s,
@@ -5268,6 +5761,402 @@ fn current_hms_timestamp() -> String {
     )
 }
 
+/// Bounded (< 15ms) direct pointer walk from active `PlayerEntity -> ServerWorld` through
+/// `ServerChunkManager -> ThreadedAnvilChunkStorage -> chunkHolders -> ChunkHolder -> WorldChunk/ProtoChunk`
+/// to read `structureStarts` and `blockEntities` directly via live JVM OOP pointers on Scan #1.
+fn walk_server_world_chunks_direct<F>(
+    player_entity_addrs: &[usize],
+    dimension: Dimension,
+    bp_klass: Option<u32>,
+    bb_klass: Option<u32>,
+    read_slice: &F,
+    oop_cfg: CompressedOopConfig,
+    region_idx: &RegionAddressIndex,
+    player: Option<&PlayerPosition>,
+    options: ScannerOptions,
+) -> (Vec<SpawnerResult>, Vec<StructureResult>, Vec<ChestResult>)
+where
+    F: Fn(usize, usize) -> Option<Vec<u8>>,
+{
+    let mut direct_spawners: Vec<SpawnerResult> = Vec::new();
+    let mut direct_structures: Vec<StructureResult> = Vec::new();
+    let mut direct_chests: Vec<ChestResult> = Vec::new();
+
+    if player_entity_addrs.is_empty() {
+        return (direct_spawners, direct_structures, direct_chests);
+    }
+
+    let deadline = Instant::now() + std::time::Duration::from_millis(14);
+    let mut world_roots: Vec<usize> = Vec::new();
+    let mut seen_roots: HashSet<usize> = HashSet::new();
+
+    for &ea in player_entity_addrs {
+        if ea == 0 || !region_idx.contains(ea, 24) {
+            continue;
+        }
+        let Some(ent_bytes) = read_slice(ea, 512) else {
+            continue;
+        };
+        for oop in extract_object_oop_fields(&ent_bytes) {
+            let Some(w_addr) = region_idx.resolve_oop(oop, oop_cfg, 24) else {
+                continue;
+            };
+            if seen_roots.insert(w_addr)
+                && read_world_dimension_direct(w_addr, read_slice, oop_cfg, region_idx).is_some()
+            {
+                world_roots.push(w_addr);
+            }
+        }
+    }
+
+    if world_roots.is_empty() {
+        return (direct_spawners, direct_structures, direct_chests);
+    }
+
+    let read_direct_bb = |addr: usize| -> Option<[i32; 6]> {
+        let b = read_slice(addr, 40)?;
+        let (m, k) = (read_u64_le(&b, 0)?, read_u32_le(&b, 8)?);
+        if k < 0x0001_0000 || !is_valid_hotspot_header_at(addr, m, k) {
+            return None;
+        }
+        if let Some(bk) = bb_klass {
+            if k != bk {
+                return None;
+            }
+        }
+        let min_x = read_i32_le(&b, 12)?;
+        let min_y = read_i32_le(&b, 16)?;
+        let min_z = read_i32_le(&b, 20)?;
+        let max_x = read_i32_le(&b, 24)?;
+        let max_y = read_i32_le(&b, 28)?;
+        let max_z = read_i32_le(&b, 32)?;
+        let w = max_x.checked_sub(min_x)?;
+        let h = max_y.checked_sub(min_y)?;
+        let d = max_z.checked_sub(min_z)?;
+        if (4..=400).contains(&w)
+            && (2..=180).contains(&h)
+            && (4..=400).contains(&d)
+            && (0..=255).contains(&min_y)
+            && (0..=255).contains(&max_y)
+            && is_sane_blockpos(min_x, min_y, min_z)
+        {
+            Some([min_x, min_y, min_z, max_x, max_y, max_z])
+        } else {
+            None
+        }
+    };
+
+    let read_direct_bp = |addr: usize| -> Option<(i32, i32, i32)> {
+        let b = read_slice(addr, 24)?;
+        let (m, k) = (read_u64_le(&b, 0)?, read_u32_le(&b, 8)?);
+        if k < 0x0001_0000
+            || !is_valid_hotspot_header_at(addr, m, k)
+            || !crate::memory::is_non_primitive_klass(k)
+        {
+            return None;
+        }
+        if let Some(pk) = bp_klass {
+            if k != pk {
+                return None;
+            }
+        }
+        let x = read_i32_le(&b, 12)?;
+        let y = read_i32_le(&b, 16)?;
+        let z = read_i32_le(&b, 20)?;
+        if (0..=255).contains(&y)
+            && is_sane_blockpos(x, y, z)
+            && !is_sectionpos_noise(x, y, z, player)
+        {
+            Some((x, y, z))
+        } else {
+            None
+        }
+    };
+
+    let mut visited: HashSet<usize> = HashSet::new();
+    let mut queue: Vec<(usize, usize)> = Vec::new();
+    for &wr in &world_roots {
+        if visited.insert(wr) {
+            queue.push((wr, 0));
+        }
+    }
+
+    let mut seen_spawner_xyz: HashSet<(i32, i32, i32)> = HashSet::new();
+    let mut seen_struct_keys: HashSet<(&'static str, i32, i32)> = HashSet::new();
+    let mut seen_chest_xyz: HashSet<(i32, i32, i32)> = HashSet::new();
+
+    let mut q_idx = 0usize;
+    while q_idx < queue.len() && visited.len() <= 2048 && Instant::now() < deadline {
+        let (addr, depth) = queue[q_idx];
+        q_idx += 1;
+        if !region_idx.contains(addr, 24) {
+            continue;
+        }
+        let Some(obj_bytes) = read_slice(addr, 192) else {
+            continue;
+        };
+        let (Some(m), Some(k)) = (read_u64_le(&obj_bytes, 0), read_u32_le(&obj_bytes, 8)) else {
+            continue;
+        };
+        if k < 0x0001_0000 || !is_valid_hotspot_header_at(addr, m, k) {
+            continue;
+        }
+
+        // Check if this object is an Object[] array (e.g., chunkHolders.value, HashMap.table, ArrayList.elementData)
+        if let Some(arr_len) = read_i32_le(&obj_bytes, 12) {
+            if (1..=4096).contains(&arr_len) && depth < 9 {
+                let sample_n = (arr_len as usize).min(4);
+                let looks_like_oop_arr = (0..sample_n).all(|s| {
+                    let o = read_u32_le(&obj_bytes, 16 + s * 4).unwrap_or(0);
+                    o == 0 || region_idx.resolve_oop(o, oop_cfg, 16).is_some()
+                });
+                if looks_like_oop_arr {
+                    let slots = (arr_len as usize).min(512);
+                    let arr_read_len = 16 + slots * 4;
+                    if let Some(full_arr) = read_slice(addr, arr_read_len) {
+                        for s in 0..slots {
+                            let o = read_u32_le(&full_arr, 16 + s * 4).unwrap_or(0);
+                            if o >= 0x0001_0000 {
+                                if let Some(child_addr) = region_idx.resolve_oop(o, oop_cfg, 24) {
+                                    if visited.insert(child_addr) && visited.len() <= 2048 {
+                                        queue.push((child_addr, depth + 1));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    continue;
+                }
+            }
+        }
+
+        let field_oops = extract_object_oop_fields(&obj_bytes);
+        if depth >= 2 && !field_oops.is_empty() {
+            // 1. Check if this object is a StructureStart (holds a BlockBox + structure type / feature)
+            let mut found_bb: Option<[i32; 6]> = None;
+            let mut found_bp: Option<(i32, i32, i32)> = None;
+            let mut child_addrs: Vec<usize> = Vec::new();
+            for &fo in &field_oops {
+                if let Some(ca) = region_idx.resolve_oop(fo, oop_cfg, 24) {
+                    if !child_addrs.contains(&ca) {
+                        child_addrs.push(ca);
+                    }
+                    if found_bb.is_none() {
+                        found_bb = read_direct_bb(ca);
+                    }
+                    if found_bp.is_none() {
+                        found_bp = read_direct_bp(ca);
+                    }
+                }
+            }
+
+            if let Some([min_x, min_y, min_z, max_x, max_y, max_z]) = found_bb {
+                if let Some(st_name) = walk_oop_graph_for_match(
+                    &child_addrs,
+                    |b| {
+                        match_structure_hits_in_bytes(b, 0)
+                            .into_iter()
+                            .next()
+                            .map(|(_, s)| s.to_string())
+                    },
+                    read_slice,
+                    oop_cfg,
+                    region_idx,
+                    3,
+                    48,
+                ) {
+                    let st_static: &'static str = match st_name.as_str() {
+                        "Bastion (Treasure)" => "Bastion (Treasure)",
+                        "Bastion (Bridge)" => "Bastion (Bridge)",
+                        "Bastion (Hoglin Stables)" => "Bastion (Hoglin Stables)",
+                        "Bastion (Housing)" => "Bastion (Housing)",
+                        "Bastion Remnant" => "Bastion Remnant",
+                        "Nether Fortress" => "Nether Fortress",
+                        "Village" => "Village",
+                        "Shipwreck" => "Shipwreck",
+                        "Desert Temple" => "Desert Temple",
+                        "Ruined Portal" => "Ruined Portal",
+                        "Mineshaft" => "Mineshaft",
+                        "Stronghold" => "Stronghold",
+                        "Buried Treasure" => "Buried Treasure",
+                        "Ocean Monument" => "Ocean Monument",
+                        "Ocean Ruin" => "Ocean Ruin",
+                        "Jungle Temple" => "Jungle Temple",
+                        "Pillager Outpost" => "Pillager Outpost",
+                        "Igloo" => "Igloo",
+                        "Witch Hut" => "Witch Hut",
+                        "Woodland Mansion" => "Woodland Mansion",
+                        "Nether Fossil" => "Nether Fossil",
+                        "End City" => "End City",
+                        _ => "",
+                    };
+                    if !st_static.is_empty()
+                        && is_structure_allowed_in_dimension(st_static, dimension)
+                    {
+                        let cx = (min_x + max_x) / 2;
+                        let cy = (min_y + max_y) / 2;
+                        let cz = (min_z + max_z) / 2;
+                        let w = max_x - min_x;
+                        let d = max_z - min_z;
+                        if seen_struct_keys.insert((st_static, cx / 16, cz / 16)) {
+                            let (horiz, d_s, v_s, dir_s, yaw_s, pitch_s) =
+                                vector_or_blank(player, cx as f64 + 0.5, cy as f64, cz as f64 + 0.5);
+                            direct_structures.push(StructureResult {
+                                structure_type: st_static.to_string(),
+                                center_x: cx,
+                                center_y: cy,
+                                center_z: cz,
+                                span_str: format!("{w}×{d}m"),
+                                horiz_dist: horiz,
+                                dist_str: d_s,
+                                vert_str: v_s,
+                                dir_str: dir_s,
+                                yaw_str: yaw_s,
+                                pitch_str: pitch_s,
+                            });
+                        }
+                    }
+                }
+            }
+
+            // 2. Check if this object is a BlockEntity (MobSpawnerBlockEntity or ChestBlockEntity)
+            if let Some((bx, by, bz)) = found_bp {
+                // Check for MobSpawnerLogic child (has 200 & 800 or resolves to blaze/silverfish)
+                let mut spawner_delay: Option<i32> = None;
+                let mut logic_children: Vec<usize> = Vec::new();
+                for &ca in &child_addrs {
+                    if let Some(cb) = read_slice(ca, 96) {
+                        let mut has_200 = false;
+                        let mut has_800 = false;
+                        let mut cand_delay: Option<i32> = None;
+                        let mut io = 12usize;
+                        while io + 4 <= cb.len() {
+                            if let Some(iv) = read_i32_le(&cb, io) {
+                                if iv == 200 {
+                                    has_200 = true;
+                                } else if iv == 800 {
+                                    has_800 = true;
+                                } else if (1..=800).contains(&iv)
+                                    && !matches!(iv, 4 | 6 | 16)
+                                    && cand_delay.is_none()
+                                {
+                                    cand_delay = Some(iv);
+                                }
+                            }
+                            io += 4;
+                        }
+                        if has_200 && has_800 {
+                            spawner_delay = cand_delay.or(Some(20));
+                            logic_children.push(ca);
+                        }
+                    }
+                }
+                if !logic_children.is_empty() {
+                    if let Some(mob_id) = walk_oop_graph_for_match(
+                        &logic_children,
+                        |b| match_closest_mob_id_in_bytes(b, 0),
+                        read_slice,
+                        oop_cfg,
+                        region_idx,
+                        5,
+                        64,
+                    ) {
+                        let display_mob = match mob_id.as_str() {
+                            "blaze" => Some("Blaze"),
+                            "silverfish" => Some("Silverfish"),
+                            _ => None,
+                        };
+                        if let Some(dmob) = display_mob {
+                            if seen_spawner_xyz.insert((bx, by, bz)) {
+                                let (horiz, d_s, v_s, dir_s, yaw_s, pitch_s) = vector_or_blank(
+                                    player,
+                                    bx as f64 + 0.5,
+                                    by as f64,
+                                    bz as f64 + 0.5,
+                                );
+                                let timer_str = spawner_delay
+                                    .map(|t| format!("{:.1}s", t as f64 / 20.0))
+                                    .unwrap_or_else(|| "-".to_string());
+                                direct_spawners.push(SpawnerResult {
+                                    mob_type: dmob.to_string(),
+                                    x: bx,
+                                    y: by,
+                                    z: bz,
+                                    spawn_delay_ticks: spawner_delay,
+                                    timer_str,
+                                    horiz_dist: horiz,
+                                    dist_str: d_s,
+                                    vert_str: v_s,
+                                    dir_str: dir_s,
+                                    yaw_str: yaw_s,
+                                    pitch_str: pitch_s,
+                                });
+                            }
+                        }
+                    }
+                } else if options.scan_chests {
+                    // Check for ChestBlockEntity lootTable Identifier("minecraft", "chests/...")
+                    for &ca in &child_addrs {
+                        if let Some((_ns, path)) =
+                            read_identifier_pair(ca, read_slice, oop_cfg, region_idx)
+                        {
+                            if let Some(raw_loot) = path.strip_prefix("chests/") {
+                                let ln = format_loot_name(raw_loot);
+                                if seen_chest_xyz.insert((bx, by, bz)) {
+                                    let container_label = format!("Unopened Chest ({ln})");
+                                    let (chunk_x, chunk_z, rel_x, rel_z, chunk_str) =
+                                        compute_chunk_coords(bx, bz);
+                                    let (horiz, d_s, v_s, dir_s, yaw_s, pitch_s) = vector_or_blank(
+                                        player,
+                                        bx as f64 + 0.5,
+                                        by as f64,
+                                        bz as f64 + 0.5,
+                                    );
+                                    direct_chests.push(ChestResult {
+                                        label: container_label.clone(),
+                                        container_label,
+                                        is_loot: true,
+                                        loot_type: Some(ln),
+                                        has_target_item: false,
+                                        is_non_empty: true,
+                                        x: bx as f64,
+                                        y: by,
+                                        z: bz as f64,
+                                        chunk_x,
+                                        chunk_z,
+                                        rel_x,
+                                        rel_z,
+                                        chunk_str,
+                                        horiz_dist: horiz,
+                                        dist_str: d_s,
+                                        vert_str: v_s,
+                                        dir_str: dir_s,
+                                        yaw_str: yaw_s,
+                                        pitch_str: pitch_s,
+                                    });
+                                }
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if depth < 8 {
+            for &fo in &field_oops {
+                if let Some(ca) = region_idx.resolve_oop(fo, oop_cfg, 24) {
+                    if visited.insert(ca) && visited.len() <= 2048 {
+                        queue.push((ca, depth + 1));
+                    }
+                }
+            }
+        }
+    }
+
+    (direct_spawners, direct_structures, direct_chests)
+}
+
 pub fn run_world_scan<F>(
     chunks: &[(usize, Vec<u8>)],
     read_slice: &F,
@@ -5278,6 +6167,7 @@ pub fn run_world_scan<F>(
     cache: &mut JvmKlassCache,
     trimmed_bytes: usize,
     override_player: Option<(f64, f64, f64)>,
+    options: ScannerOptions,
 ) -> ScanSnapshot
 where
     F: Fn(usize, usize) -> Option<Vec<u8>> + Sync,
@@ -5322,6 +6212,7 @@ where
                 cached_box_klass,
                 known_bb_klass,
                 cached_bp_klass,
+                options.scan_chests,
             )
         })
         .collect();
@@ -5329,6 +6220,7 @@ where
     let mut player_box_cands = Vec::new();
     let mut abilities_addrs: HashSet<usize> = HashSet::new();
     let mut all_spawner_sigs = Vec::new();
+    let mut all_spawner_mob_hits = Vec::new();
     let mut raw_boxes = Vec::new();
     let mut raw_bps = Vec::new();
     let mut arr27_cands = Vec::new();
@@ -5337,10 +6229,41 @@ where
         player_box_cands.extend(cr.player_boxes);
         abilities_addrs.extend(cr.abilities_addrs);
         all_spawner_sigs.extend(cr.spawner_sigs);
+        all_spawner_mob_hits.extend(cr.spawner_mob_hits);
         raw_boxes.extend(cr.raw_blockboxes);
         raw_bps.extend(cr.raw_blockpos);
         arr27_cands.extend(cr.arr27_cands);
         loot_str_hits.extend(cr.loot_str_hits);
+    }
+
+    // Re-validate cached narrowKlass IDs on every scan so stale klasses across world reloads recover in Pass 1
+    let mut cold_bp = cold_bp;
+    let mut cached_bp_klass = cached_bp_klass;
+    if cached_bp_klass.is_some() && raw_bps.is_empty() {
+        cache.blockpos_klass = None;
+        cached_bp_klass = None;
+        cold_bp = true;
+    }
+    let mut cold_bb = cold_bb;
+    if known_bb_klass.is_some() && raw_boxes.is_empty() {
+        cache.blockbox_klass = None;
+        known_bb_klass = None;
+        cold_bb = true;
+    }
+    if cached_box_klass.is_some() && need_player_scan && player_box_cands.is_empty() {
+        cache.box_klass = None;
+    }
+    if cold_bp && raw_bps.is_empty() && cache.blockpos_klass.is_none() {
+        // Recover raw BlockPos candidates immediately in this same scan pass
+        let recovered: Vec<RawBlockPos> = chunks
+            .par_iter()
+            .enumerate()
+            .flat_map(|(c_idx, (c_addr, buf))| {
+                scan_chunk_single_pass(c_idx, *c_addr, buf, false, None, None, None, false)
+                    .raw_blockpos
+            })
+            .collect();
+        raw_bps = recovered;
     }
 
     // Derive MobSpawnerLogic header anchors early (for O(1) OOP calibration & chest exclusion)
@@ -5485,9 +6408,10 @@ where
         }
     }
 
-    // Step 3A: Mob Spawners (1.16.1 layout -> MobSpawnerBlockEntity -> Blaze/Silverfish only)
-    let (spawner_results, spawner_coords) = bind_and_resolve_spawners(
+    // Step 3A: Mob Spawners (Dual-Path: Path A MobSpawnerBlockEntity/Logic + Path B TLAB Mob ID Anchor)
+    let (mut spawner_results, spawner_coords) = bind_and_resolve_spawners(
         &all_spawner_sigs,
+        &all_spawner_mob_hits,
         chunks,
         &cached_read,
         &bp_by_bucket,
@@ -5498,8 +6422,8 @@ where
         player_pos.as_ref(),
     );
 
-    // Step 3C: Strict OOP-Owned Chest/Barrel + BlockItem/Item Resolution + 18-Item Target Whitelist
-    let chest_results = if !verified_bps.is_empty() {
+    // Step 3C: Strict OOP-Owned Chest/Barrel + Optional Loot/Item Resolution (short-circuited via options)
+    let mut chest_results = if options.scan_chests && !verified_bps.is_empty() {
         classify_chests_from_verified_blockpos(
             &verified_bps,
             &bp_by_oop,
@@ -5514,6 +6438,7 @@ where
             oop_cfg,
             &region_idx,
             player_pos.as_ref(),
+            options.show_chest_loot,
         )
     } else {
         Vec::new()
@@ -5529,7 +6454,7 @@ where
     );
 
     // Step 3B: Structures (dimension-validated + loot-chest correlation + Mineshaft fix)
-    let structure_results = coalesce_structures(
+    let mut structure_results = coalesce_structures(
         &dominant_boxes,
         &chest_results,
         dimension,
@@ -5538,6 +6463,49 @@ where
         &region_idx,
         player_pos.as_ref(),
     );
+
+    // Direct WorldChunk Pointer Walk (< 15ms): ServerWorld -> chunkHolders -> WorldChunk/ProtoChunk -> structureStarts & blockEntities
+    let (wc_spawners, wc_structures, wc_chests) = walk_server_world_chunks_direct(
+        &player_entity_addrs,
+        dimension,
+        bp_klass,
+        known_bb_klass,
+        &cached_read,
+        oop_cfg,
+        &region_idx,
+        player_pos.as_ref(),
+        options,
+    );
+    for sp in wc_spawners {
+        if !spawner_results.iter().any(|e| {
+            e.mob_type == sp.mob_type
+                && (e.x - sp.x).abs() <= 4
+                && (e.y - sp.y).abs() <= 4
+                && (e.z - sp.z).abs() <= 4
+        }) {
+            spawner_results.push(sp);
+        }
+    }
+    for st in wc_structures {
+        if !structure_results.iter().any(|e| {
+            e.structure_type == st.structure_type
+                && (e.center_x - st.center_x).abs() <= 24
+                && (e.center_z - st.center_z).abs() <= 24
+        }) {
+            structure_results.push(st);
+        }
+    }
+    if options.scan_chests {
+        for ch in wc_chests {
+            if !chest_results.iter().any(|e| {
+                (e.x.round() as i32 - ch.x.round() as i32).abs() <= 1
+                    && e.y == ch.y
+                    && (e.z.round() as i32 - ch.z.round() as i32).abs() <= 1
+            }) {
+                chest_results.push(ch);
+            }
+        }
+    }
 
     let barter_quota = collect_barter_quota(
         chunks,
