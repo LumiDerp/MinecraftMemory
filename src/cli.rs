@@ -4,17 +4,20 @@ use std::fmt::Write as FmtWrite;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{mpsc, Arc};
+use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::scanner::{
-    filter_snapshot, BarterQuota, ChestFilter, ChestResult, Dimension, JvmKlassCache,
-    ScanSnapshot, SpawnerResult, StructureResult, ViewMode, WorldKnowledgeCache,
+    filter_snapshot, filter_structures, BarterQuota, ChestFilter, ChestResult, Dimension,
+    JvmKlassCache, ScanSnapshot, ScannerOptions, SpawnerResult, StructureResult, ViewMode,
+    WorldKnowledgeCache,
 };
-use crate::ui::{emit_completion_chime, fmt_coord, perform_live_scan};
+use crate::ui::{
+    emit_completion_chime, fmt_coord, perform_live_scan, spawn_global_hotkey_listener,
+    vk_display_name, HotkeyAction, SharedHotkeyState,
+};
 
-const LIVE_REFRESH_SECS: f64 = 1.5;
 const DEFAULT_ROW_CAP: usize = 20;
 const MODE_CONFIG_FILENAME: &str = "spawner_finder_mode.txt";
 
@@ -443,15 +446,23 @@ pub fn prompt_launch_mode() -> Option<LaunchMode> {
 // --- Interactive CLI Radar Renderer & Runtime ---
 
 enum WorkerCmd {
-    ScanNow,
+    ScanNow {
+        trigger_hotkey: Option<String>,
+        options: ScannerOptions,
+    },
     ClearCache,
     Shutdown,
 }
 
 enum WorkerMsg {
-    Snapshot(Box<ScanSnapshot>),
+    Snapshot {
+        snap: Box<ScanSnapshot>,
+        trigger_hotkey: Option<String>,
+    },
     Error(String),
     CacheCleared,
+    HotkeyBound(u32),
+    HotkeyBindCancelled,
 }
 
 fn spawn_cli_scanner_worker(
@@ -474,17 +485,27 @@ fn spawn_cli_scanner_worker(
                     prev_quota_met = false;
                     let _ = msg_tx.send(WorkerMsg::CacheCleared);
                 }
-                WorkerCmd::ScanNow => {
+                WorkerCmd::ScanNow {
+                    trigger_hotkey,
+                    options,
+                } => {
                     scanning_flag.store(true, Ordering::Relaxed);
-                    let res = perform_live_scan(explicit_pid, &mut klass_cache, override_xz);
+                    let res =
+                        perform_live_scan(explicit_pid, &mut klass_cache, override_xz, options);
                     match res {
                         Ok(raw_snap) => {
-                            let merged = knowledge_cache.merge_snapshot(&raw_snap);
+                            let mut merged = knowledge_cache.merge_snapshot(&raw_snap);
+                            if !options.scan_chests {
+                                merged.chests.clear();
+                            }
                             if merged.barter_quota.all_met && !prev_quota_met {
                                 emit_completion_chime();
                             }
                             prev_quota_met = merged.barter_quota.all_met;
-                            let _ = msg_tx.send(WorkerMsg::Snapshot(Box::new(merged)));
+                            let _ = msg_tx.send(WorkerMsg::Snapshot {
+                                snap: Box::new(merged),
+                                trigger_hotkey,
+                            });
                         }
                         Err(err) => {
                             let _ = msg_tx.send(WorkerMsg::Error(err));
@@ -503,7 +524,8 @@ pub struct CliViewState<'a> {
     pub toast_msg: Option<&'a str>,
     pub is_scanning: bool,
     pub scan_elapsed_secs: f64,
-    pub live_radar: bool,
+    pub options: ScannerOptions,
+    pub last_trigger_label: Option<&'a str>,
     pub render_only: bool,
     pub view_mode: ViewMode,
     pub chest_filter: ChestFilter,
@@ -762,31 +784,49 @@ pub fn render_cli_frame(state: &CliViewState<'_>) -> String {
     }
 
     // Active mode pills
-    let live_pill = if state.live_radar {
-        format!("{FG_EMERALD}{BOLD}LIVE: ON{RESET}")
+    let hk_name = vk_display_name(state.options.hotkey_vk);
+    let hk_pill = if state.options.is_binding_hotkey {
+        format!("{FG_GOLD}{BOLD}BIND: Press any key to bind (Esc to cancel)...{RESET}")
+    } else if state.options.hotkey_enabled {
+        format!("{FG_EMERALD}{BOLD}HOTKEY: ON [{hk_name}]{RESET}")
     } else {
-        format!("{FG_MUTED}LIVE: OFF{RESET}")
+        format!("{FG_MUTED}HOTKEY: OFF [{hk_name}]{RESET}")
+    };
+    let chests_pill = if state.options.scan_chests {
+        format!("{FG_EMERALD}SCAN CHESTS: ON{RESET}")
+    } else {
+        format!("{FG_MUTED}SCAN CHESTS: OFF{RESET}")
+    };
+    let loot_pill = if !state.options.scan_chests {
+        format!("{FG_MUTED}CHEST LOOT: OFF{RESET}")
+    } else if state.options.show_chest_loot {
+        format!("{FG_GOLD}{BOLD}CHEST LOOT: ON{RESET}")
+    } else {
+        format!("{FG_PRIMARY}CHEST LOOT: OFF{RESET}")
+    };
+    let structs_pill = if state.options.important_structures_only {
+        format!("{FG_EMERALD}STRUCTS: IMPORTANT{RESET}")
+    } else {
+        format!("{FG_PRIMARY}STRUCTS: ALL{RESET}")
     };
     let range_pill = if state.render_only {
-        "RANGE: RENDER ONLY"
+        "RANGE: RENDER"
     } else {
-        "RANGE: ALL CACHED"
-    };
-    let cap_pill = if state.cap_rows {
-        "ROWS: TOP 20"
-    } else {
-        "ROWS: ALL"
+        "RANGE: ALL"
     };
     let radar_pill = if state.show_radar {
         "RADAR: ON"
     } else {
         "RADAR: OFF"
     };
+    let trig_suffix = match state.last_trigger_label {
+        Some(lbl) => format!("  {FG_MUTED}|{RESET}  {FG_EMERALD}VIA [{lbl}]{RESET}"),
+        None => String::new(),
+    };
     let _ = writeln!(
         out,
-        "{live_pill}  {FG_MUTED}|{RESET}  {FG_CYAN}VIEW: {}{RESET}  {FG_MUTED}|{RESET}  {FG_PRIMARY}{range_pill}{RESET}  {FG_MUTED}|{RESET}  {FG_GOLD}CHESTS: {}{RESET}  {FG_MUTED}|{RESET}  {FG_PRIMARY}{cap_pill}{RESET}  {FG_MUTED}|{RESET}  {FG_PRIMARY}{radar_pill}{RESET}",
+        "{hk_pill}  {FG_MUTED}|{RESET}  {chests_pill}  {FG_MUTED}|{RESET}  {loot_pill}  {FG_MUTED}|{RESET}  {structs_pill}  {FG_MUTED}|{RESET}  {FG_CYAN}VIEW: {}{RESET}  {FG_MUTED}|{RESET}  {FG_PRIMARY}{range_pill}{RESET}  {FG_MUTED}|{RESET}  {FG_PRIMARY}{radar_pill}{RESET}{trig_suffix}",
         state.view_mode.label(),
-        state.chest_filter.label(),
     );
 
     if let Some(err) = state.error_msg {
@@ -804,10 +844,19 @@ pub fn render_cli_frame(state: &CliViewState<'_>) -> String {
     render_quota_section(&mut out, quota);
     let _ = writeln!(out, "{FG_MUTED}{rule}{RESET}");
 
-    let (vis_sp, vis_st, vis_ch) = match state.snapshot {
-        Some(s) => filter_snapshot(s, state.render_only, state.chest_filter),
+    let eff_chest_filter = if state.options.show_chest_loot {
+        state.chest_filter
+    } else {
+        ChestFilter::All
+    };
+    let (vis_sp, all_st, mut vis_ch) = match state.snapshot {
+        Some(s) => filter_snapshot(s, state.render_only, eff_chest_filter),
         None => (Vec::new(), Vec::new(), Vec::new()),
     };
+    let vis_st = filter_structures(&all_st, state.options.important_structures_only);
+    if !state.options.scan_chests {
+        vis_ch.clear();
+    }
 
     // Optional 2D ASCII Radar
     if state.show_radar {
@@ -869,10 +918,14 @@ pub fn render_cli_frame(state: &CliViewState<'_>) -> String {
     // 4. Structures Panel
     if matches!(state.view_mode, ViewMode::All | ViewMode::Structures) {
         let shown = vis_st.len().min(cap);
+        let count_str = if state.options.important_structures_only && vis_st.len() < all_st.len() {
+            format!("{} / {}", vis_st.len(), all_st.len())
+        } else {
+            format!("{}", vis_st.len())
+        };
         let _ = writeln!(
             out,
-            "{BOLD}{FG_CYAN}=== STRUCTURES ({}{}) ==={RESET}",
-            vis_st.len(),
+            "{BOLD}{FG_CYAN}=== STRUCTURES ({count_str}{}) ==={RESET}",
             if shown < vis_st.len() {
                 format!(", showing top {shown}")
             } else {
@@ -909,39 +962,49 @@ pub fn render_cli_frame(state: &CliViewState<'_>) -> String {
 
     // 5. Chests & Loot Panel
     if matches!(state.view_mode, ViewMode::All | ViewMode::Chests) {
-        let shown = vis_ch.len().min(cap);
-        let _ = writeln!(
-            out,
-            "{BOLD}{FG_GOLD}=== CHESTS & LOOT ({}{}) ==={RESET}",
-            vis_ch.len(),
-            if shown < vis_ch.len() {
-                format!(", showing top {shown}")
-            } else {
-                String::new()
-            }
-        );
-        if vis_ch.is_empty() {
-            let _ = writeln!(out, "  {FG_MUTED}No matching chests in active range.{RESET}");
-        } else {
-            let label_w = width.saturating_sub(54).clamp(26, 66);
+        if !state.options.scan_chests {
+            let _ = writeln!(out, "{BOLD}{FG_MUTED}=== CHESTS & LOOT (OFF) ==={RESET}");
             let _ = writeln!(
                 out,
-                "  {DIM}{FG_MUTED}{:<label_w$} {:<20} {:>7} {:>8} {:>4} {:>8}{RESET}",
-                "CONTENTS / LOOT", "COORDS (X, Y, Z)", "DIST", "VERT", "DIR", "YAW"
+                "  {FG_MUTED}Chest scanning disabled (press [C] to enable).{RESET}"
             );
-            for ch in vis_ch.iter().take(cap) {
-                let col = chest_ansi(&ch.label, ch.has_target_item);
-                let coords = format!("({}, {}, {})", fmt_coord(ch.x), ch.y, fmt_coord(ch.z));
+        } else {
+            let shown = vis_ch.len().min(cap);
+            let _ = writeln!(
+                out,
+                "{BOLD}{FG_GOLD}=== CHESTS & LOOT ({}{}) ==={RESET}",
+                vis_ch.len(),
+                if shown < vis_ch.len() {
+                    format!(", showing top {shown}")
+                } else {
+                    String::new()
+                }
+            );
+            if vis_ch.is_empty() {
+                let _ = writeln!(out, "  {FG_MUTED}No matching chests in active range.{RESET}");
+            } else {
+                let label_w = width.saturating_sub(74).clamp(18, 48);
                 let _ = writeln!(
                     out,
-                    "  {col}{:<label_w$}{RESET} {FG_PRIMARY}{:<20}{RESET} {FG_MUTED}{:>7} {:>8} {:>4}{RESET} {BOLD}{FG_CYAN}{:>8}{RESET}",
-                    truncate_str(&ch.label, label_w),
-                    coords,
-                    ch.dist_str,
-                    ch.vert_str,
-                    ch.dir_str,
-                    ch.yaw_str,
+                    "  {DIM}{FG_MUTED}{:<label_w$} {:<20} {:<20} {:>7} {:>8} {:>4} {:>8}{RESET}",
+                    "CONTAINER / LOOT", "COORDS (X, Y, Z)", "CHUNK", "DIST", "VERT", "DIR", "YAW"
                 );
+                for ch in vis_ch.iter().take(cap) {
+                    let disp = ch.display_label(state.options.show_chest_loot);
+                    let col = chest_ansi(disp, ch.has_target_item);
+                    let coords = format!("({}, {}, {})", fmt_coord(ch.x), ch.y, fmt_coord(ch.z));
+                    let _ = writeln!(
+                        out,
+                        "  {col}{:<label_w$}{RESET} {FG_PRIMARY}{:<20}{RESET} {FG_VIOLET}{:<20}{RESET} {FG_MUTED}{:>7} {:>8} {:>4}{RESET} {BOLD}{FG_CYAN}{:>8}{RESET}",
+                        truncate_str(disp, label_w),
+                        coords,
+                        ch.chunk_str,
+                        ch.dist_str,
+                        ch.vert_str,
+                        ch.dir_str,
+                        ch.yaw_str,
+                    );
+                }
             }
         }
         let _ = writeln!(out);
@@ -952,14 +1015,17 @@ pub fn render_cli_frame(state: &CliViewState<'_>) -> String {
     let _ = write!(
         out,
         "{BOLD}{FG_PRIMARY}[Enter/S]{RESET}{FG_MUTED} Scan  \
-         {BOLD}{FG_PRIMARY}[L]{RESET}{FG_MUTED} Live  \
+         {BOLD}{FG_PRIMARY}[H]{RESET}{FG_MUTED} Hotkey  \
+         {BOLD}{FG_PRIMARY}[B]{RESET}{FG_MUTED} Bind  \
+         {BOLD}{FG_PRIMARY}[C]{RESET}{FG_MUTED} Chests  \
+         {BOLD}{FG_PRIMARY}[L]{RESET}{FG_MUTED} Loot  \
+         {BOLD}{FG_PRIMARY}[I]{RESET}{FG_MUTED} Important  \
+         {BOLD}{FG_PRIMARY}[K]{RESET}{FG_MUTED} Clear  \
          {BOLD}{FG_PRIMARY}[1-4]{RESET}{FG_MUTED} View  \
          {BOLD}{FG_PRIMARY}[R]{RESET}{FG_MUTED} Range  \
          {BOLD}{FG_PRIMARY}[F]{RESET}{FG_MUTED} Filter  \
-         {BOLD}{FG_PRIMARY}[A]{RESET}{FG_MUTED} Cap  \
          {BOLD}{FG_PRIMARY}[M]{RESET}{FG_MUTED} Radar  \
-         {BOLD}{FG_PRIMARY}[C]{RESET}{FG_MUTED} Clear  \
-         {BOLD}{FG_CYAN}[G]{RESET}{FG_MUTED} Switch to GUI  \
+         {BOLD}{FG_CYAN}[G]{RESET}{FG_MUTED} GUI  \
          {BOLD}{FG_CRIMSON}[Q]{RESET}{FG_MUTED} Quit{RESET}"
     );
     out
@@ -968,19 +1034,24 @@ pub fn render_cli_frame(state: &CliViewState<'_>) -> String {
 pub fn run_cli(
     explicit_pid: Option<u32>,
     override_xz: Option<(i32, i32)>,
-    start_live: bool,
     initial_render_only: bool,
     initial_chest_filter: ChestFilter,
     initial_view: ViewMode,
+    initial_options: ScannerOptions,
 ) -> CliExit {
     let guard = console::ConsoleGuard::enter(true, Some("MCSR Heap Radar — 1.16.1 (CLI)"));
 
     if !guard.is_tty {
         // Non-interactive terminal fallback: run a single live scan and print summary
         let mut cache = JvmKlassCache::default();
-        return match perform_live_scan(explicit_pid, &mut cache, override_xz) {
+        return match perform_live_scan(explicit_pid, &mut cache, override_xz, initial_options) {
             Ok(snap) => {
-                crate::ui::print_headless_summary(&snap, initial_render_only, initial_chest_filter);
+                crate::ui::print_headless_summary(
+                    &snap,
+                    initial_render_only,
+                    initial_chest_filter,
+                    initial_options.show_chest_loot,
+                );
                 CliExit::Quit(0)
             }
             Err(err) => {
@@ -993,26 +1064,62 @@ pub fn run_cli(
     let (cmd_tx, cmd_rx) = mpsc::channel();
     let (msg_tx, msg_rx) = mpsc::channel();
     let scanning = Arc::new(AtomicBool::new(false));
+    let stop_hotkey = Arc::new(AtomicBool::new(false));
+    let hotkey_shared = Arc::new(Mutex::new(SharedHotkeyState::new(initial_options)));
+
     spawn_cli_scanner_worker(
         explicit_pid,
         override_xz,
         cmd_rx,
-        msg_tx,
+        msg_tx.clone(),
         Arc::clone(&scanning),
     );
-    let _ = cmd_tx.send(WorkerCmd::ScanNow);
+
+    let hk_shared_cb = Arc::clone(&hotkey_shared);
+    let cmd_tx_cb = cmd_tx.clone();
+    let msg_tx_cb = msg_tx;
+    let scanning_cb = Arc::clone(&scanning);
+    spawn_global_hotkey_listener(
+        Arc::clone(&hotkey_shared),
+        Arc::clone(&stop_hotkey),
+        move |action| match action {
+            HotkeyAction::TriggerScan(vk) => {
+                if !scanning_cb.load(Ordering::Relaxed) {
+                    let opts = hk_shared_cb
+                        .lock()
+                        .map(|st| st.options)
+                        .unwrap_or_default();
+                    let _ = cmd_tx_cb.send(WorkerCmd::ScanNow {
+                        trigger_hotkey: Some(vk_display_name(vk)),
+                        options: opts,
+                    });
+                }
+            }
+            HotkeyAction::Bound(vk) => {
+                let _ = msg_tx_cb.send(WorkerMsg::HotkeyBound(vk));
+            }
+            HotkeyAction::BindCancelled => {
+                let _ = msg_tx_cb.send(WorkerMsg::HotkeyBindCancelled);
+            }
+            HotkeyAction::None => {}
+        },
+    );
+
+    let _ = cmd_tx.send(WorkerCmd::ScanNow {
+        trigger_hotkey: None,
+        options: initial_options,
+    });
 
     let mut snapshot: Option<ScanSnapshot> = None;
     let mut error_msg: Option<String> = None;
     let mut toast: Option<(String, Instant)> = None;
-    let mut live_radar = start_live;
+    let mut last_trigger_label: Option<String> = None;
     let mut render_only = initial_render_only;
     let mut chest_filter = initial_chest_filter;
     let mut view_mode = initial_view;
     let mut cap_rows = true;
     let mut show_radar = false;
 
-    let mut last_scan_finished = Instant::now();
     let mut scan_started_at = Instant::now();
     let mut was_scanning = false;
     let mut last_draw = Instant::now() - Duration::from_secs(10);
@@ -1022,20 +1129,33 @@ pub fn run_cli(
     let exit = loop {
         while let Ok(msg) = msg_rx.try_recv() {
             match msg {
-                WorkerMsg::Snapshot(snap) => {
+                WorkerMsg::Snapshot {
+                    snap,
+                    trigger_hotkey,
+                } => {
+                    last_trigger_label = trigger_hotkey;
                     snapshot = Some(*snap);
                     error_msg = None;
-                    last_scan_finished = Instant::now();
                     dirty = true;
                 }
                 WorkerMsg::Error(err) => {
                     error_msg = Some(err);
-                    last_scan_finished = Instant::now();
                     dirty = true;
                 }
                 WorkerMsg::CacheCleared => {
                     snapshot = None;
                     toast = Some(("World knowledge cache cleared.".to_string(), Instant::now()));
+                    dirty = true;
+                }
+                WorkerMsg::HotkeyBound(vk) => {
+                    toast = Some((
+                        format!("Global hotkey bound to [{}].", vk_display_name(vk)),
+                        Instant::now(),
+                    ));
+                    dirty = true;
+                }
+                WorkerMsg::HotkeyBindCancelled => {
+                    toast = Some(("Hotkey rebind cancelled.".to_string(), Instant::now()));
                     dirty = true;
                 }
             }
@@ -1050,14 +1170,6 @@ pub fn run_cli(
         }
         was_scanning = is_scanning;
 
-        if live_radar
-            && !is_scanning
-            && last_scan_finished.elapsed().as_secs_f64() >= LIVE_REFRESH_SECS
-        {
-            let _ = cmd_tx.send(WorkerCmd::ScanNow);
-            dirty = true;
-        }
-
         if let Some((_, at)) = &toast {
             if at.elapsed() >= Duration::from_secs(2) {
                 toast = None;
@@ -1071,65 +1183,120 @@ pub fn run_cli(
             dirty = true;
         }
 
+        let mut opts = hotkey_shared
+            .lock()
+            .map(|st| st.options)
+            .unwrap_or_default();
+
         if let Some(ev) = guard.poll_key() {
-            match ev {
-                KeyEvent::Esc | KeyEvent::CtrlC | KeyEvent::Char('q') | KeyEvent::Char('Q') => {
-                    break CliExit::Quit(0);
-                }
-                KeyEvent::Char('g') | KeyEvent::Char('G') => {
-                    save_launch_mode(LaunchMode::Gui);
-                    break CliExit::SwitchToGui;
-                }
-                KeyEvent::Enter | KeyEvent::Char('s') | KeyEvent::Char('S') => {
-                    if !is_scanning {
-                        let _ = cmd_tx.send(WorkerCmd::ScanNow);
+            // While capturing a new global hotkey, drain console keys without triggering CLI shortcuts.
+            if !opts.is_binding_hotkey {
+                match ev {
+                    KeyEvent::Esc
+                    | KeyEvent::CtrlC
+                    | KeyEvent::Char('q')
+                    | KeyEvent::Char('Q') => {
+                        break CliExit::Quit(0);
+                    }
+                    KeyEvent::Char('g') | KeyEvent::Char('G') => {
+                        save_launch_mode(LaunchMode::Gui);
+                        break CliExit::SwitchToGui;
+                    }
+                    KeyEvent::Enter | KeyEvent::Char('s') | KeyEvent::Char('S') => {
+                        if !is_scanning {
+                            let _ = cmd_tx.send(WorkerCmd::ScanNow {
+                                trigger_hotkey: None,
+                                options: opts,
+                            });
+                            dirty = true;
+                        }
+                    }
+                    KeyEvent::Char('h') | KeyEvent::Char('H') => {
+                        if let Ok(mut st) = hotkey_shared.lock() {
+                            st.options.hotkey_enabled = !st.options.hotkey_enabled;
+                            opts = st.options;
+                        }
                         dirty = true;
                     }
-                }
-                KeyEvent::Char('l') | KeyEvent::Char('L') => {
-                    live_radar = !live_radar;
-                    if live_radar && !is_scanning {
-                        let _ = cmd_tx.send(WorkerCmd::ScanNow);
+                    KeyEvent::Char('b') | KeyEvent::Char('B') => {
+                        if let Ok(mut st) = hotkey_shared.lock() {
+                            st.begin_rebind();
+                            opts = st.options;
+                        }
+                        dirty = true;
                     }
-                    dirty = true;
+                    KeyEvent::Char('c') | KeyEvent::Char('C') => {
+                        if let Ok(mut st) = hotkey_shared.lock() {
+                            st.options.scan_chests = !st.options.scan_chests;
+                            opts = st.options;
+                        }
+                        if opts.scan_chests && !is_scanning {
+                            let _ = cmd_tx.send(WorkerCmd::ScanNow {
+                                trigger_hotkey: None,
+                                options: opts,
+                            });
+                        }
+                        dirty = true;
+                    }
+                    KeyEvent::Char('l') | KeyEvent::Char('L') => {
+                        if let Ok(mut st) = hotkey_shared.lock() {
+                            st.options.show_chest_loot = !st.options.show_chest_loot;
+                            opts = st.options;
+                        }
+                        if opts.scan_chests && !is_scanning {
+                            let _ = cmd_tx.send(WorkerCmd::ScanNow {
+                                trigger_hotkey: None,
+                                options: opts,
+                            });
+                        }
+                        dirty = true;
+                    }
+                    KeyEvent::Char('i') | KeyEvent::Char('I') => {
+                        if let Ok(mut st) = hotkey_shared.lock() {
+                            st.options.important_structures_only =
+                                !st.options.important_structures_only;
+                            opts = st.options;
+                        }
+                        dirty = true;
+                    }
+                    KeyEvent::Char('k') | KeyEvent::Char('K') => {
+                        let _ = cmd_tx.send(WorkerCmd::ClearCache);
+                        dirty = true;
+                    }
+                    KeyEvent::Char('1') => {
+                        view_mode = ViewMode::All;
+                        dirty = true;
+                    }
+                    KeyEvent::Char('2') => {
+                        view_mode = ViewMode::Spawners;
+                        dirty = true;
+                    }
+                    KeyEvent::Char('3') => {
+                        view_mode = ViewMode::Structures;
+                        dirty = true;
+                    }
+                    KeyEvent::Char('4') => {
+                        view_mode = ViewMode::Chests;
+                        dirty = true;
+                    }
+                    KeyEvent::Char('r') | KeyEvent::Char('R') => {
+                        render_only = !render_only;
+                        dirty = true;
+                    }
+                    KeyEvent::Char('f') | KeyEvent::Char('F') => {
+                        chest_filter = chest_filter.next();
+                        dirty = true;
+                    }
+                    KeyEvent::Char('a') | KeyEvent::Char('A') => {
+                        cap_rows = !cap_rows;
+                        dirty = true;
+                    }
+                    KeyEvent::Char('m') | KeyEvent::Char('M') => {
+                        show_radar = !show_radar;
+                        dirty = true;
+                    }
+                    _ => {}
                 }
-                KeyEvent::Char('1') => {
-                    view_mode = ViewMode::All;
-                    dirty = true;
-                }
-                KeyEvent::Char('2') => {
-                    view_mode = ViewMode::Spawners;
-                    dirty = true;
-                }
-                KeyEvent::Char('3') => {
-                    view_mode = ViewMode::Structures;
-                    dirty = true;
-                }
-                KeyEvent::Char('4') => {
-                    view_mode = ViewMode::Chests;
-                    dirty = true;
-                }
-                KeyEvent::Char('r') | KeyEvent::Char('R') => {
-                    render_only = !render_only;
-                    dirty = true;
-                }
-                KeyEvent::Char('f') | KeyEvent::Char('F') => {
-                    chest_filter = chest_filter.next();
-                    dirty = true;
-                }
-                KeyEvent::Char('a') | KeyEvent::Char('A') => {
-                    cap_rows = !cap_rows;
-                    dirty = true;
-                }
-                KeyEvent::Char('m') | KeyEvent::Char('M') => {
-                    show_radar = !show_radar;
-                    dirty = true;
-                }
-                KeyEvent::Char('c') | KeyEvent::Char('C') => {
-                    let _ = cmd_tx.send(WorkerCmd::ClearCache);
-                    dirty = true;
-                }
-                _ => {}
             }
         }
 
@@ -1140,7 +1307,8 @@ pub fn run_cli(
                 toast_msg: toast.as_ref().map(|(s, _)| s.as_str()),
                 is_scanning,
                 scan_elapsed_secs: scan_started_at.elapsed().as_secs_f64(),
-                live_radar,
+                options: opts,
+                last_trigger_label: last_trigger_label.as_deref(),
                 render_only,
                 view_mode,
                 chest_filter,
@@ -1158,6 +1326,7 @@ pub fn run_cli(
         thread::sleep(Duration::from_millis(30));
     };
 
+    stop_hotkey.store(true, Ordering::Relaxed);
     let _ = cmd_tx.send(WorkerCmd::Shutdown);
     exit
 }

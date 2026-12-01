@@ -24,7 +24,8 @@ use windows_sys::Win32::System::Diagnostics::ToolHelp::{
 };
 #[cfg(windows)]
 use windows_sys::Win32::System::Memory::{
-    VirtualQueryEx, MEMORY_BASIC_INFORMATION, MEM_COMMIT, MEM_PRIVATE, PAGE_READWRITE,
+    VirtualQueryEx, MEMORY_BASIC_INFORMATION, MEM_COMMIT, MEM_PRIVATE, PAGE_EXECUTE_READWRITE,
+    PAGE_GUARD, PAGE_NOACCESS, PAGE_READWRITE,
 };
 #[cfg(windows)]
 use windows_sys::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
@@ -1183,9 +1184,15 @@ pub fn collect_private_heap_spans(handle: HANDLE) -> Vec<(usize, usize)> {
             break;
         }
 
+        let base_protect = mbi.Protect & 0xFF;
+        let is_readable_rw =
+            base_protect == PAGE_READWRITE || base_protect == PAGE_EXECUTE_READWRITE;
+        let is_guarded_or_noaccess =
+            (mbi.Protect & PAGE_GUARD) != 0 || base_protect == PAGE_NOACCESS;
         let valid = mbi.State == MEM_COMMIT
             && mbi.Type == MEM_PRIVATE
-            && mbi.Protect == PAGE_READWRITE
+            && is_readable_rw
+            && !is_guarded_or_noaccess
             && size >= MIN_REGION_SIZE;
 
         if valid {
@@ -1217,6 +1224,45 @@ pub fn collect_private_heap_spans(handle: HANDLE) -> Vec<(usize, usize)> {
         spans.push((cb, cur_size));
     }
     spans
+}
+
+/// Compare post-scan `VirtualQueryEx` spans against pre-scan spans and return ONLY newly
+/// committed address ranges (indicating a G1GC Eden evacuation occurred during the scan).
+pub fn diff_new_heap_spans(
+    prev: &[(usize, usize)],
+    curr: &[(usize, usize)],
+) -> Vec<(usize, usize)> {
+    let mut new_spans = Vec::new();
+    for &(c_base, c_size) in curr {
+        let c_end = c_base.saturating_add(c_size);
+        let mut cursor = c_base;
+        for &(p_base, p_size) in prev {
+            let p_end = p_base.saturating_add(p_size);
+            if p_end <= cursor {
+                continue;
+            }
+            if p_base >= c_end {
+                break;
+            }
+            if p_base > cursor {
+                let gap = p_base - cursor;
+                if gap >= MIN_REGION_SIZE {
+                    new_spans.push((cursor, gap));
+                }
+            }
+            cursor = cursor.max(p_end);
+            if cursor >= c_end {
+                break;
+            }
+        }
+        if cursor < c_end {
+            let rem = c_end - cursor;
+            if rem >= MIN_REGION_SIZE {
+                new_spans.push((cursor, rem));
+            }
+        }
+    }
+    new_spans
 }
 
 #[cfg(windows)]

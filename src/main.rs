@@ -11,18 +11,23 @@ use crate::cli::{
 };
 use crate::loot::generate_loot_items;
 use crate::memory::{
-    instance_label_for, is_valid_hotspot_header, oop_configs_for_anchor, read_peb_strings_with,
-    read_render_distance_from_dir, resolve_game_dir_with, select_minecraft_candidate,
-    trim_zero_deadspace, CompressedOopConfig, GameDirSource, ProcessInfo, MIN_GAME_WORKING_SET,
-    PEB_PROCESS_PARAMETERS_OFFSET, PLAYER_BOX_WIDTH_F32, RUPP_COMMAND_LINE_OFFSET,
-    RUPP_CURRENT_DIRECTORY_OFFSET,
+    diff_new_heap_spans, instance_label_for, is_valid_hotspot_header, oop_configs_for_anchor,
+    read_peb_strings_with, read_render_distance_from_dir, resolve_game_dir_with,
+    select_minecraft_candidate, trim_zero_deadspace, CompressedOopConfig, GameDirSource,
+    ProcessInfo, MIN_GAME_WORKING_SET, PEB_PROCESS_PARAMETERS_OFFSET, PLAYER_BOX_WIDTH_F32,
+    RUPP_COMMAND_LINE_OFFSET, RUPP_CURRENT_DIRECTORY_OFFSET,
 };
 use crate::scanner::{
-    compute_mc_pitch, compute_mc_yaw, filter_snapshot, run_world_scan, BarterQuota, ChestFilter,
-    ChestResult, Dimension, JvmKlassCache, PlayerPosition, ScanSnapshot, SpawnerResult,
-    StructureResult, ViewMode, WorldKnowledgeCache,
+    compute_chunk_coords, compute_mc_pitch, compute_mc_yaw, filter_snapshot, filter_structures,
+    is_important_structure, run_world_scan, select_active_player_dimension, BarterQuota,
+    ChestFilter, ChestResult, Dimension, JvmKlassCache, PlayerEntityCandidate, PlayerPosition,
+    ScanSnapshot, ScannerOptions, SpawnerResult, StructureResult, ViewMode, WorldKnowledgeCache,
+    DEFAULT_HOTKEY_VK,
 };
-use crate::ui::{perform_live_scan, print_headless_summary, run_gui, GuiExit};
+use crate::ui::{
+    perform_live_scan, print_headless_summary, run_gui, vk_display_name, GuiExit, HotkeyAction,
+    HotkeyStateMachine, VK_ESCAPE_CODE,
+};
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
 enum CliView {
@@ -693,6 +698,10 @@ fn build_synthetic_heap_snapshot() -> Result<(ScanSnapshot, JvmKlassCache), Stri
         ..Default::default()
     };
 
+    let full_opts = ScannerOptions {
+        show_chest_loot: true,
+        ..ScannerOptions::default()
+    };
     let snap = run_world_scan(
         &active_chunks,
         &reader,
@@ -703,6 +712,7 @@ fn build_synthetic_heap_snapshot() -> Result<(ScanSnapshot, JvmKlassCache), Stri
         &mut cache,
         trimmed_bytes,
         None,
+        full_opts,
     );
 
     if snap.elapsed_sec >= 1.5 {
@@ -732,9 +742,74 @@ fn build_synthetic_heap_snapshot() -> Result<(ScanSnapshot, JvmKlassCache), Stri
         &mut cache,
         trimmed_bytes,
         None,
+        full_opts,
     );
     if snap2.elapsed_sec >= 1.5 {
         return Err(format!("Cached rescan too slow: {:.3}s", snap2.elapsed_sec));
+    }
+
+    // Verify true short-circuit: scan_chests == false skips all chest extraction
+    let mut no_chest_cache = JvmKlassCache {
+        pid: Some(99999),
+        ..Default::default()
+    };
+    let snap_no_chests = run_world_scan(
+        &active_chunks,
+        &reader,
+        &spans,
+        99999,
+        12,
+        12 * 16,
+        &mut no_chest_cache,
+        trimmed_bytes,
+        None,
+        ScannerOptions {
+            scan_chests: false,
+            ..ScannerOptions::default()
+        },
+    );
+    if !snap_no_chests.chests.is_empty() || snap_no_chests.spawners.len() != 2 {
+        return Err(format!(
+            "scan_chests=false should return 0 chests while keeping spawners, got chests={}, spawners={}",
+            snap_no_chests.chests.len(),
+            snap_no_chests.spawners.len()
+        ));
+    }
+
+    // Verify true short-circuit: show_chest_loot == false skips Object[27]/ItemStack resolution
+    // while preserving all 6 chests, block coords, and Euclidean chunk coords.
+    let mut no_loot_cache = JvmKlassCache {
+        pid: Some(99999),
+        ..Default::default()
+    };
+    let snap_no_loot = run_world_scan(
+        &active_chunks,
+        &reader,
+        &spans,
+        99999,
+        12,
+        12 * 16,
+        &mut no_loot_cache,
+        trimmed_bytes,
+        None,
+        ScannerOptions::default(),
+    );
+    if snap_no_loot.chests.len() != 6 || !no_loot_cache.item_registry.is_empty() {
+        return Err(format!(
+            "show_chest_loot=false should find 6 chests with empty item_registry, got chests={}, reg={:?}",
+            snap_no_loot.chests.len(),
+            no_loot_cache.item_registry
+        ));
+    }
+    if snap_no_loot
+        .chests
+        .iter()
+        .any(|c| c.label != c.container_label || !c.chunk_str.starts_with("C: "))
+    {
+        return Err(format!(
+            "show_chest_loot=false chests must use container-only labels & chunk coords: {:?}",
+            snap_no_loot.chests
+        ));
     }
 
     let player = snap
@@ -798,7 +873,7 @@ fn build_synthetic_heap_snapshot() -> Result<(ScanSnapshot, JvmKlassCache), Stri
     if all_ch.iter().any(|c| c.x as i32 == 1 && c.y == 4 && c.z as i32 == 1) {
         return Err("SectionPos (1, 4, 1) leaked into chests".to_string());
     }
-    if ren_ch.len() != 4 || tgt_ch.len() != 4 || ne_ch.len() != 4 {
+    if ren_ch.len() != 6 || tgt_ch.len() != 4 || ne_ch.len() != 5 {
         return Err(format!(
             "Unexpected chest counts: all={}, target={}, non_empty={} ({ren_ch:?})",
             ren_ch.len(),
@@ -806,7 +881,10 @@ fn build_synthetic_heap_snapshot() -> Result<(ScanSnapshot, JvmKlassCache), Stri
             ne_ch.len()
         ));
     }
-    if ren_ch.iter().any(|c| {
+    if ren_ch.iter().any(|c| c.x as i32 == 114) {
+        return Err(format!("Unowned chest at x=114 leaked into output: {ren_ch:?}"));
+    }
+    if tgt_ch.iter().any(|c| {
         c.label.contains("Dirt")
             || c.label.contains("Cobblestone")
             || c.label.contains("Empty")
@@ -816,7 +894,7 @@ fn build_synthetic_heap_snapshot() -> Result<(ScanSnapshot, JvmKlassCache), Stri
             || c.x as i32 == 114
     }) {
         return Err(format!(
-            "Excluded empty / non-target / unowned chest leaked into output: {ren_ch:?}"
+            "Excluded empty / non-target / unowned chest leaked into target filter: {tgt_ch:?}"
         ));
     }
     let pop_chest = tgt_ch
@@ -1194,6 +1272,10 @@ fn verify_java17_high_klass_and_seedqueue() -> Result<ScanSnapshot, String> {
         &mut cache,
         trimmed,
         None,
+        ScannerOptions {
+            show_chest_loot: true,
+            ..ScannerOptions::default()
+        },
     );
 
     if cache.oop_cfg
@@ -1538,7 +1620,42 @@ fn verify_bastion_loot_barter_and_yaw() -> Result<ScanSnapshot, String> {
         &mut cache,
         trimmed,
         None,
+        ScannerOptions {
+            show_chest_loot: true,
+            ..ScannerOptions::default()
+        },
     );
+    // Also verify show_chest_loot=false short-circuits JavaRandom loot rolling on Ruined Portal chest
+    let mut cache_nl = JvmKlassCache {
+        pid: Some(44444),
+        ..Default::default()
+    };
+    let snap_nl = run_world_scan(
+        &active_chunks,
+        &reader,
+        &spans,
+        44444,
+        12,
+        192,
+        &mut cache_nl,
+        trimmed,
+        None,
+        ScannerOptions::default(),
+    );
+    if let Some(rp_nl) = snap_nl
+        .chests
+        .iter()
+        .find(|c| c.x as i32 == 110 && c.y == 64 && c.z as i32 == 210)
+    {
+        if rp_nl.label != "Unopened Chest (Ruined Portal)" {
+            return Err(format!(
+                "show_chest_loot=false should skip JavaRandom rolling, got '{}'",
+                rp_nl.label
+            ));
+        }
+    } else {
+        return Err("Missing Ruined Portal chest under show_chest_loot=false".to_string());
+    }
 
     if snap.dimension != Dimension::TheNether {
         return Err(format!("Expected TheNether, got {:?}", snap.dimension));
@@ -1559,10 +1676,12 @@ fn verify_bastion_loot_barter_and_yaw() -> Result<ScanSnapshot, String> {
         .iter()
         .find(|c| c.x as i32 == 110 && c.y == 64 && c.z as i32 == 210)
         .ok_or_else(|| format!("Missing deterministic Ruined Portal chest: {:?}", snap.chests))?;
-    if !rp_chest.label.starts_with("Chest: ") {
+    if !rp_chest.label.starts_with("Unopened (Ruined Portal): ")
+        || rp_chest.container_label != "Unopened Chest (Ruined Portal)"
+    {
         return Err(format!(
-            "Expected deterministic loot prediction 'Chest: ...', got '{}'",
-            rp_chest.label
+            "Expected deterministic loot prediction 'Unopened (Ruined Portal): ...', got label='{}', container='{}'",
+            rp_chest.label, rp_chest.container_label
         ));
     }
     if !snap.barter_quota.all_met
@@ -1690,6 +1809,7 @@ fn verify_knowledge_cache_and_guardrails() -> Result<(), String> {
         &mut kcache,
         trimmed,
         None,
+        ScannerOptions::default(),
     );
     if !snap_ms
         .structures
@@ -1750,6 +1870,7 @@ fn verify_knowledge_cache_and_guardrails() -> Result<(), String> {
         }],
         chests: vec![ChestResult {
             label: "Unopened Chest (Mineshaft)".to_string(),
+            container_label: "Unopened Chest (Mineshaft)".to_string(),
             is_loot: true,
             loot_type: Some("Mineshaft".to_string()),
             has_target_item: false,
@@ -1757,6 +1878,11 @@ fn verify_knowledge_cache_and_guardrails() -> Result<(), String> {
             x: 0.0,
             y: 64,
             z: 10.0,
+            chunk_x: 0,
+            chunk_z: 0,
+            rel_x: 0,
+            rel_z: 10,
+            chunk_str: "C: 0, 0 (0, 10)".to_string(),
             horiz_dist: None,
             dist_str: String::new(),
             vert_str: String::new(),
@@ -1824,6 +1950,7 @@ fn verify_knowledge_cache_and_guardrails() -> Result<(), String> {
         }],
         chests: vec![ChestResult {
             label: "Chest: 8x Iron Ingot".to_string(),
+            container_label: "Unopened Chest (Mineshaft)".to_string(),
             is_loot: true,
             loot_type: Some("Mineshaft".to_string()),
             has_target_item: true,
@@ -1831,6 +1958,11 @@ fn verify_knowledge_cache_and_guardrails() -> Result<(), String> {
             x: 0.0,
             y: 64,
             z: 10.0,
+            chunk_x: 0,
+            chunk_z: 0,
+            rel_x: 0,
+            rel_z: 10,
+            chunk_str: "C: 0, 0 (0, 10)".to_string(),
             horiz_dist: None,
             dist_str: String::new(),
             vert_str: String::new(),
@@ -1887,6 +2019,740 @@ fn verify_knowledge_cache_and_guardrails() -> Result<(), String> {
     Ok(())
 }
 
+fn verify_hotkey_chunks_and_chest_toggle() -> Result<(), String> {
+    // 1. ScannerOptions defaults
+    let mut opts = ScannerOptions::default();
+    if !opts.hotkey_enabled
+        || opts.hotkey_vk != DEFAULT_HOTKEY_VK
+        || opts.is_binding_hotkey
+        || !opts.scan_chests
+        || opts.show_chest_loot
+        || !opts.important_structures_only
+    {
+        return Err(format!("Unexpected ScannerOptions::default(): {opts:?}"));
+    }
+
+    // 2. Rising-edge hotkey + rebind state machine (pre-held ignore, F7, Mouse 4, Esc cancel, focused bind)
+    let mut sm = HotkeyStateMachine::default();
+    let mut keys = [false; 256];
+
+    // Disabled hotkey must not trigger
+    opts.hotkey_enabled = false;
+    keys[0x75] = true;
+    if sm.step(&mut opts, &keys) != HotkeyAction::None {
+        return Err("Disabled hotkey must not trigger".to_string());
+    }
+    // Re-enabling while F6 is still held must not misfire
+    opts.hotkey_enabled = true;
+    if sm.step(&mut opts, &keys) != HotkeyAction::None {
+        return Err("Key still held when re-enabling hotkey must not misfire".to_string());
+    }
+    keys[0x75] = false;
+    if sm.step(&mut opts, &keys) != HotkeyAction::None {
+        return Err("Release must not trigger".to_string());
+    }
+    // Fresh F6 rising edge triggers once, held does not re-trigger
+    keys[0x75] = true;
+    if sm.step(&mut opts, &keys) != HotkeyAction::TriggerScan(0x75) {
+        return Err("First F6 rising edge should trigger scan".to_string());
+    }
+    if sm.step(&mut opts, &keys) != HotkeyAction::None {
+        return Err("Held F6 must not re-trigger".to_string());
+    }
+    keys[0x75] = false;
+    let _ = sm.step(&mut opts, &keys);
+
+    // Enter rebind mode while 'B' (0x42) is already held down -> pre-held key must be ignored
+    keys[0x42] = true;
+    opts.is_binding_hotkey = true;
+    sm.begin_bind(&keys);
+    if sm.step(&mut opts, &keys) != HotkeyAction::None || !opts.is_binding_hotkey {
+        return Err("Pre-held key 'B' must be ignored during hotkey rebind".to_string());
+    }
+    // Press VK_F7 (0x76) -> binds cleanly without firing a scan on the same press
+    keys[0x76] = true;
+    if sm.step(&mut opts, &keys) != HotkeyAction::Bound(0x76)
+        || opts.hotkey_vk != 0x76
+        || opts.is_binding_hotkey
+    {
+        return Err(format!("Expected bind to VK_F7, got opts={opts:?}"));
+    }
+    // Keeping VK_F7 held on the next tick must NOT fire a scan
+    if sm.step(&mut opts, &keys) != HotkeyAction::None {
+        return Err("Newly bound VK_F7 still held must not self-trigger a scan".to_string());
+    }
+    keys[0x42] = false;
+    keys[0x76] = false;
+    let _ = sm.step(&mut opts, &keys);
+    keys[0x76] = true;
+    if sm.step(&mut opts, &keys) != HotkeyAction::TriggerScan(0x76) {
+        return Err("Fresh press of newly bound VK_F7 should trigger scan".to_string());
+    }
+    keys[0x76] = false;
+    let _ = sm.step(&mut opts, &keys);
+
+    // Rebind to VK_XBUTTON1 (0x05 / Mouse 4)
+    opts.is_binding_hotkey = true;
+    sm.begin_bind(&keys);
+    keys[0x05] = true;
+    if sm.step(&mut opts, &keys) != HotkeyAction::Bound(0x05) || opts.hotkey_vk != 0x05 {
+        return Err("Expected bind to VK_XBUTTON1 (Mouse 4)".to_string());
+    }
+    if sm.step(&mut opts, &keys) != HotkeyAction::None {
+        return Err("Mouse 4 still held after bind must not self-trigger".to_string());
+    }
+    keys[0x05] = false;
+    let _ = sm.step(&mut opts, &keys);
+
+    // Enter rebind mode and cancel cleanly on VK_ESCAPE (0x1B) without changing hotkey_vk
+    opts.is_binding_hotkey = true;
+    sm.begin_bind(&keys);
+    keys[VK_ESCAPE_CODE as usize] = true;
+    if sm.step(&mut opts, &keys) != HotkeyAction::BindCancelled
+        || opts.is_binding_hotkey
+        || opts.hotkey_vk != 0x05
+    {
+        return Err(format!("VK_ESCAPE should cancel rebind cleanly, got {opts:?}"));
+    }
+    keys[VK_ESCAPE_CODE as usize] = false;
+    let _ = sm.step(&mut opts, &keys);
+
+    // Focused egui bind (apply_focused_bind) with VK_F8 (0x77)
+    opts.is_binding_hotkey = true;
+    if sm.apply_focused_bind(&mut opts, 0x77) != HotkeyAction::Bound(0x77)
+        || opts.hotkey_vk != 0x77
+        || opts.is_binding_hotkey
+    {
+        return Err("Focused bind to VK_F8 failed".to_string());
+    }
+    keys[0x77] = true;
+    if sm.step(&mut opts, &keys) != HotkeyAction::None {
+        return Err("Focused bind must suppress scan while VK_F8 remains held".to_string());
+    }
+
+    // 3. Human-readable VK display names
+    let name_cases = [
+        (0x75, "F6"),
+        (0x76, "F7"),
+        (0x04, "Middle Mouse"),
+        (0x05, "Mouse 4"),
+        (0x06, "Mouse 5"),
+        (0x21, "PgUp"),
+        (0x22, "PgDn"),
+        (0x60, "Num 0"),
+        (0x41, "A"),
+    ];
+    for (vk, expected) in name_cases {
+        let actual = vk_display_name(vk);
+        if actual != expected {
+            return Err(format!("vk_display_name({vk:#X}) = '{actual}', expected '{expected}'"));
+        }
+    }
+
+    // 4. Euclidean chunk coordinate math (matches Minecraft negative modulo semantics)
+    let cases = [
+        (-174, 178, (-11, 11, 2, 2, "C: -11, 11 (2, 2)")),
+        (9, 9, (0, 0, 9, 9, "C: 0, 0 (9, 9)")),
+        (-1, -1, (-1, -1, 15, 15, "C: -1, -1 (15, 15)")),
+    ];
+    for (bx, bz, (ecx, ecz, erx, erz, estr)) in cases {
+        let (cx, cz, rx, rz, cstr) = compute_chunk_coords(bx, bz);
+        if (cx, cz, rx, rz, cstr.as_str()) != (ecx, ecz, erx, erz, estr) {
+            return Err(format!(
+                "Chunk coord mismatch for ({bx}, {bz}): got ({cx}, {cz}, {rx}, {rz}, '{cstr}')"
+            ));
+        }
+    }
+
+    // 5. Chest Loot OFF preserves all OOP-owned chests with block + chunk coords and zero item strings
+    let (snap, _cache) = build_synthetic_heap_snapshot()?;
+    let (_sp, _st, all_chests) = filter_snapshot(&snap, true, ChestFilter::All);
+    if all_chests.len() != 6 {
+        return Err(format!(
+            "Chest Loot OFF should show all 6 OOP-owned chests, got {}",
+            all_chests.len()
+        ));
+    }
+    for ch in &all_chests {
+        if !ch.chunk_str.starts_with("C: ") {
+            return Err(format!("Missing chunk_str on chest: {ch:?}"));
+        }
+        let container = ch.display_label(false);
+        for item_tok in ["Obsidian", "Iron Ingot", "String", "Cobblestone", "Dirt"] {
+            if container.contains(item_tok) {
+                return Err(format!(
+                    "Container label leaked item '{item_tok}' when show_chest_loot=false: '{container}'"
+                ));
+            }
+        }
+    }
+    let ch104 = all_chests
+        .iter()
+        .find(|c| c.x as i32 == 104)
+        .ok_or_else(|| "Missing chest at x=104".to_string())?;
+    if (ch104.chunk_x, ch104.chunk_z, ch104.rel_x, ch104.rel_z) != (6, -13, 8, 3)
+        || ch104.chunk_str != "C: 6, -13 (8, 3)"
+        || ch104.display_label(false) != "Chest"
+        || ch104.display_label(true) != "Chest: 8x Iron Ingot, 64x Obsidian, 5x String"
+    {
+        return Err(format!("Unexpected ch104 chest toggle/chunk formatting: {ch104:?}"));
+    }
+
+    Ok(())
+}
+
+fn verify_nether_dimension_and_single_scan_spawners() -> Result<(), String> {
+    // 1. Unit check: discard removed Overworld entity, prefer active ClientPlayerEntity in The Nether
+    let dim_sel = select_active_player_dimension(&[
+        PlayerEntityCandidate {
+            x: 400.5,
+            y: 64.0,
+            z: -800.5,
+            removed: true,
+            is_client: true,
+            dimension: Dimension::Overworld,
+        },
+        PlayerEntityCandidate {
+            x: 50.5,
+            y: 64.0,
+            z: -100.5,
+            removed: false,
+            is_client: true,
+            dimension: Dimension::TheNether,
+        },
+    ]);
+    if dim_sel != Dimension::TheNether {
+        return Err(format!("Expected TheNether from select_active_player_dimension, got {dim_sel:?}"));
+    }
+
+    // 2. Full synthetic heap:
+    //    - Earlier in memory: Overworld ServerWorld + lone stale post-portal Overworld PlayerEntity
+    //    - Later in memory: Active Nether ClientPlayerEntity + ServerPlayerEntity twin pair (< 2.0m)
+    //      whose World uses DimensionType (coordinateScale = 8.0) with NO "the_nether" string!
+    //    - Pass 1 (single scan) spawners:
+    //      * Path A: Blaze spawner with idle spawnDelay == 20 and Fabric-mixin shifted BlockEntity offsets (+36/+44)
+    //      * Path B: Silverfish spawner with NO contiguous [4,16,6,4,800,delay,200] signature,
+    //        discovered solely via "minecraft:silverfish" TLAB proximity + back-reference chain!
+    let base: usize = 0x2000_0000;
+    let mut buf = vec![0u8; 256 * 1024];
+    let mark: u64 = 1;
+    let mark_aged: u64 = 0x19;
+    let k_box: u32 = 0x2010_5550;
+    let k_player: u32 = 0x2010_5AA0;
+    let k_ab: u32 = 0x2010_5CC0;
+    let k_vec: u32 = 0x2010_6110;
+    let k_bp: u32 = 0x2012_4440;
+    let k_be: u32 = 0x2012_8880;
+    let k_logic: u32 = 0x2012_9990;
+    let k_arr: u32 = 0x2015_3330;
+    let k_tag: u32 = 0x2018_6660;
+    let k_str: u32 = 0x2018_7770;
+    let oop = |off: usize| -> u32 { ((base + off) >> 3) as u32 };
+    let write_jstr_latin1 = |b: &mut [u8], str_off: usize, arr_off: usize, text: &str| {
+        let raw = text.as_bytes();
+        write_u64(b, arr_off, mark_aged);
+        write_u32(b, arr_off + 8, k_arr);
+        write_i32(b, arr_off + 12, raw.len() as i32);
+        b[arr_off + 16..arr_off + 16 + raw.len()].copy_from_slice(raw);
+        write_u64(b, str_off, mark_aged);
+        write_u32(b, str_off + 8, k_str);
+        write_u32(b, str_off + 12, oop(arr_off));
+    };
+
+    let hw = PLAYER_BOX_WIDTH_F32 * 0.5;
+
+    // --- Earlier in memory: Overworld ServerWorld + stale lone Overworld PlayerEntity ---
+    write_jstr_latin1(&mut buf, 0x0140, 0x0100, "minecraft");
+    write_jstr_latin1(&mut buf, 0x01C0, 0x0180, "dimension");
+    write_jstr_latin1(&mut buf, 0x0240, 0x0200, "overworld");
+    // Identifier("minecraft", "dimension") at 0x0280, Identifier("minecraft", "overworld") at 0x02C0
+    write_u64(&mut buf, 0x0280, mark_aged);
+    write_u32(&mut buf, 0x0288, k_tag);
+    write_u32(&mut buf, 0x028C, oop(0x0140));
+    write_u32(&mut buf, 0x0290, oop(0x01C0));
+    write_u64(&mut buf, 0x02C0, mark_aged);
+    write_u32(&mut buf, 0x02C8, k_tag);
+    write_u32(&mut buf, 0x02CC, oop(0x0140));
+    write_u32(&mut buf, 0x02D0, oop(0x0240));
+    // Overworld RegistryKey at 0x0300
+    write_u64(&mut buf, 0x0300, mark_aged);
+    write_u32(&mut buf, 0x0308, k_tag);
+    write_u32(&mut buf, 0x030C, oop(0x0280));
+    write_u32(&mut buf, 0x0310, oop(0x02C0));
+    // Overworld ServerWorld at 0x0380
+    write_u64(&mut buf, 0x0380, mark_aged);
+    write_u32(&mut buf, 0x0388, k_tag);
+    write_u32(&mut buf, 0x038C, oop(0x0300));
+
+    // Stale Overworld player Box (0x0400), Vec3d (0x0480), Abilities (0x0500), PlayerEntity (0x0600)
+    let (sx, sy, sz) = (400.5_f64, 64.0_f64, -800.5_f64);
+    write_u64(&mut buf, 0x0400, mark_aged);
+    write_u32(&mut buf, 0x0408, k_box);
+    for (i, &v) in [sx - hw, sy, sz - hw, sx + hw, sy + 1.8, sz + hw].iter().enumerate() {
+        write_f64(&mut buf, 0x0410 + i * 8, v);
+    }
+    write_u64(&mut buf, 0x0480, mark_aged);
+    write_u32(&mut buf, 0x0488, k_vec);
+    write_f64(&mut buf, 0x0490, sx);
+    write_f64(&mut buf, 0x0498, sy);
+    write_f64(&mut buf, 0x04A0, sz);
+    write_u64(&mut buf, 0x0500, mark_aged);
+    write_u32(&mut buf, 0x0508, k_ab);
+    buf[0x050C..0x0510].copy_from_slice(&0.05_f32.to_le_bytes());
+    buf[0x0510..0x0514].copy_from_slice(&0.1_f32.to_le_bytes());
+    write_u64(&mut buf, 0x0600, mark_aged);
+    write_u32(&mut buf, 0x0608, k_player);
+    write_u32(&mut buf, 0x060C, oop(0x0400));
+    write_u32(&mut buf, 0x0610, oop(0x0480));
+    write_u32(&mut buf, 0x0614, oop(0x0500));
+    write_u32(&mut buf, 0x0618, oop(0x0380)); // points to Overworld ServerWorld
+
+    // --- Later in memory: Active Nether Twin Players with DimensionType (coordinateScale = 8.0) ---
+    let (nx, ny, nz) = (50.5_f64, 64.0_f64, -100.5_f64);
+    // Client box (0x1000) & Server box (0x1080) within 0.4 blocks (< 2.0m twin)
+    write_u64(&mut buf, 0x1000, mark);
+    write_u32(&mut buf, 0x1008, k_box);
+    for (i, &v) in [nx - hw, ny, nz - hw, nx + hw, ny + 1.8, nz + hw].iter().enumerate() {
+        write_f64(&mut buf, 0x1010 + i * 8, v);
+    }
+    write_u64(&mut buf, 0x1080, mark);
+    write_u32(&mut buf, 0x1088, k_box);
+    for (i, &v) in [nx + 0.4 - hw, ny, nz - hw, nx + 0.4 + hw, ny + 1.8, nz + hw]
+        .iter()
+        .enumerate()
+    {
+        write_f64(&mut buf, 0x1090 + i * 8, v);
+    }
+    write_u64(&mut buf, 0x1100, mark);
+    write_u32(&mut buf, 0x1108, k_vec);
+    write_f64(&mut buf, 0x1110, nx);
+    write_f64(&mut buf, 0x1118, ny);
+    write_f64(&mut buf, 0x1120, nz);
+    write_u64(&mut buf, 0x1180, mark);
+    write_u32(&mut buf, 0x1188, k_ab);
+    buf[0x118C..0x1190].copy_from_slice(&0.05_f32.to_le_bytes());
+    buf[0x1190..0x1194].copy_from_slice(&0.1_f32.to_le_bytes());
+
+    // Nether DimensionType (0x1200) with coordinateScale = 8.0_f64, ultrawarm = true, hasCeiling = true
+    write_u64(&mut buf, 0x1200, mark_aged);
+    write_u32(&mut buf, 0x1208, k_tag);
+    write_f64(&mut buf, 0x1210, 8.0_f64);
+    buf[0x1218] = 1; // ultrawarm
+    buf[0x1219] = 1; // hasCeiling
+    // Nether World (0x1280) pointing to DimensionType (0x1200) — NO "the_nether" string!
+    write_u64(&mut buf, 0x1280, mark_aged);
+    write_u32(&mut buf, 0x1288, k_tag);
+    write_u32(&mut buf, 0x128C, oop(0x1200));
+
+    // Active Nether ClientPlayerEntity (0x1300) + ServerPlayerEntity (0x1400 with spawnPointDimension = Overworld)
+    write_u64(&mut buf, 0x1300, mark);
+    write_u32(&mut buf, 0x1308, k_player);
+    write_u32(&mut buf, 0x130C, oop(0x1000));
+    write_u32(&mut buf, 0x1310, oop(0x1100));
+    write_u32(&mut buf, 0x1314, oop(0x1180));
+    write_u32(&mut buf, 0x1318, oop(0x1280));
+
+    write_u64(&mut buf, 0x1400, mark);
+    write_u32(&mut buf, 0x1408, k_player);
+    write_u32(&mut buf, 0x140C, oop(0x1080));
+    write_u32(&mut buf, 0x1410, oop(0x1100));
+    write_u32(&mut buf, 0x1414, oop(0x1180));
+    write_u32(&mut buf, 0x1418, oop(0x0300)); // spawnPointDimension = Overworld
+    write_u32(&mut buf, 0x141C, oop(0x1280)); // active world = Nether
+
+    // --- Path A Blaze Spawner (idle spawnDelay == 20 + Fabric-mixin shifted BlockEntity offsets +36/+44) ---
+    write_u64(&mut buf, 0x2000, mark);
+    write_u32(&mut buf, 0x2008, k_bp);
+    write_i32(&mut buf, 0x200C, 60);
+    write_i32(&mut buf, 0x2010, 58);
+    write_i32(&mut buf, 0x2014, -90);
+    write_jstr_latin1(&mut buf, 0x2060, 0x2018, "minecraft:blaze");
+    // MobSpawnerLogic (0x2100) with idle spawnDelay == 20
+    write_u64(&mut buf, 0x2100, mark);
+    write_u32(&mut buf, 0x2108, k_logic);
+    for (idx, val) in [4i32, 16, 6, 4, 800, 20, 200].iter().enumerate() {
+        write_i32(&mut buf, 0x2110 + idx * 4, *val);
+    }
+    write_u32(&mut buf, 0x2130, oop(0x2060));
+    // Shifted MobSpawnerBlockEntity (0x2200): BlockPos at +36 (0x24), Logic at +44 (0x2C)
+    write_u64(&mut buf, 0x2200, mark);
+    write_u32(&mut buf, 0x2208, k_be);
+    write_u32(&mut buf, 0x2224, oop(0x2000));
+    write_u32(&mut buf, 0x222C, oop(0x2100));
+
+    // --- Path B Silverfish Spawner (NO contiguous Path A signature; TLAB proximity + back-reference chain) ---
+    write_u64(&mut buf, 0x8000, mark_aged);
+    write_u32(&mut buf, 0x8008, k_bp);
+    write_i32(&mut buf, 0x800C, 45);
+    write_i32(&mut buf, 0x8010, 32);
+    write_i32(&mut buf, 0x8014, -110);
+    write_jstr_latin1(&mut buf, 0x8080, 0x8018, "minecraft:silverfish");
+    // CompoundTag (0x8100) -> String (0x8080)
+    write_u64(&mut buf, 0x8100, mark_aged);
+    write_u32(&mut buf, 0x8108, k_tag);
+    write_u32(&mut buf, 0x8110, oop(0x8080));
+    // Reordered MobSpawnerLogic (0x8180) with NO [4,16,6,4] multiset, just 200/800/20 + CompoundTag OOP
+    write_u64(&mut buf, 0x8180, mark_aged);
+    write_u32(&mut buf, 0x8188, k_logic);
+    write_i32(&mut buf, 0x818C, 200);
+    write_i32(&mut buf, 0x8190, 20);
+    write_i32(&mut buf, 0x81A8, 800);
+    write_u32(&mut buf, 0x81B0, oop(0x8100));
+    // MobSpawnerBlockEntity (0x8240) -> BlockPos (0x8000) + Logic (0x8180)
+    write_u64(&mut buf, 0x8240, mark_aged);
+    write_u32(&mut buf, 0x8248, k_be);
+    write_u32(&mut buf, 0x8260, oop(0x8000));
+    write_u32(&mut buf, 0x8268, oop(0x8180));
+
+    let spans = [(base, buf.len())];
+    let (active_chunks, trimmed) = trim_zero_deadspace(base, &buf);
+    let reader = |addr: usize, size: usize| -> Option<Vec<u8>> {
+        let start = addr.checked_sub(base)?;
+        if start < buf.len() {
+            Some(buf[start..(start + size).min(buf.len())].to_vec())
+        } else {
+            None
+        }
+    };
+
+    // Pass 1 with a STALE wrong cached blockpos_klass to verify automatic same-scan re-validation!
+    let mut cache = JvmKlassCache {
+        pid: Some(77777),
+        blockpos_klass: Some(0x20FF_DEAD),
+        ..Default::default()
+    };
+    let snap = run_world_scan(
+        &active_chunks,
+        &reader,
+        &spans,
+        77777,
+        12,
+        192,
+        &mut cache,
+        trimmed,
+        None,
+        ScannerOptions::default(),
+    );
+
+    if snap.dimension != Dimension::TheNether {
+        return Err(format!(
+            "Expected TheNether via active twin player + DimensionType(coordinateScale=8.0), got {:?}",
+            snap.dimension
+        ));
+    }
+    let p = snap
+        .player
+        .as_ref()
+        .ok_or_else(|| "Missing active Nether player".to_string())?;
+    if (p.x - 50.5).abs() > 1.0 || (p.z - (-100.5)).abs() > 1.0 {
+        return Err(format!(
+            "Selected stale Overworld player instead of active Nether twin: {p:?}"
+        ));
+    }
+
+    let blaze = snap
+        .spawners
+        .iter()
+        .find(|s| s.mob_type == "Blaze" && s.x == 60 && s.y == 58 && s.z == -90)
+        .ok_or_else(|| format!("Path A idle/shifted Blaze spawner missed on Pass 1: {:?}", snap.spawners))?;
+    if blaze.spawn_delay_ticks != Some(20) {
+        return Err(format!("Expected idle spawnDelay == 20, got {blaze:?}"));
+    }
+    let silverfish = snap
+        .spawners
+        .iter()
+        .find(|s| s.mob_type == "Silverfish" && s.x == 45 && s.y == 32 && s.z == -110)
+        .ok_or_else(|| format!("Path B TLAB Silverfish spawner missed on Pass 1: {:?}", snap.spawners))?;
+    if silverfish.spawn_delay_ticks != Some(20) {
+        return Err(format!("Expected Path B Silverfish delay == 20, got {silverfish:?}"));
+    }
+
+    // Verify WorldKnowledgeCache clears stale Overworld entries immediately on transition to TheNether
+    let mut wk = WorldKnowledgeCache::default();
+    let ow_snap = ScanSnapshot {
+        dimension: Dimension::Overworld,
+        ..snap.clone()
+    };
+    let _ = wk.merge_snapshot(&ow_snap);
+    let nether_merged = wk.merge_snapshot(&snap);
+    if nether_merged.dimension != Dimension::TheNether || nether_merged.spawners.len() != 2 {
+        return Err(format!(
+            "WorldKnowledgeCache failed to lock Nether spawners on transition: {:?}",
+            nether_merged.spawners
+        ));
+    }
+
+    Ok(())
+}
+
+fn verify_important_structures_and_worldchunk_walk() -> Result<(), String> {
+    // 1. Verify is_important_structure() whitelist & exclusions
+    let accepted = [
+        "Bastion (Treasure)",
+        "Bastion (Bridge)",
+        "Bastion (Hoglin Stables)",
+        "Bastion (Housing)",
+        "Bastion Remnant",
+        "Nether Fortress",
+        "Village",
+        "Shipwreck",
+        "Desert Temple",
+        "Ruined Portal",
+    ];
+    for name in accepted {
+        if !is_important_structure(name) {
+            return Err(format!("Expected '{name}' to be classified as an important structure"));
+        }
+    }
+    let rejected = [
+        "Mineshaft",
+        "Stronghold",
+        "Buried Treasure",
+        "Ocean Monument",
+        "Nether Fossil",
+        "Ocean Ruin",
+        "Jungle Temple",
+        "Pillager Outpost",
+        "Igloo",
+        "Witch Hut",
+        "Woodland Mansion",
+        "End City",
+        "Structure (Unidentified)",
+    ];
+    for name in rejected {
+        if is_important_structure(name) {
+            return Err(format!("Expected '{name}' to be hidden when important_structures_only=true"));
+        }
+    }
+
+    // 2. Non-destructive caching: WorldKnowledgeCache retains all structures while toggle filters display
+    let (snap, _cache) = build_synthetic_heap_snapshot()?;
+    let mut wk = WorldKnowledgeCache::default();
+    let merged = wk.merge_snapshot(&snap);
+    let total_cached = merged.structures.len();
+    if total_cached < 4 {
+        return Err(format!("Expected at least 4 cached structures, got {total_cached}"));
+    }
+    let (_sp, all_st, _ch) = filter_snapshot(&merged, true, ChestFilter::All);
+    let imp_st = filter_structures(&all_st, true);
+    let unfilt_st = filter_structures(&all_st, false);
+    if imp_st.is_empty()
+        || imp_st.len() >= total_cached
+        || unfilt_st.len() != total_cached
+        || wk.structures.len() != total_cached
+    {
+        return Err(format!(
+            "Non-destructive structure filter mismatch: imp={}, unfilt={}, cached={}",
+            imp_st.len(),
+            unfilt_st.len(),
+            wk.structures.len()
+        ));
+    }
+
+    // 3. Lightweight G1GC tail region diff
+    let pre = [(0x1000_0000usize, 0x0040_0000usize)];
+    let post = [
+        (0x1000_0000usize, 0x0040_0000usize),
+        (0x2000_0000usize, 0x0020_0000usize),
+    ];
+    let diff = diff_new_heap_spans(&pre, &post);
+    if diff != vec![(0x2000_0000usize, 0x0020_0000usize)] {
+        return Err(format!("Unexpected G1GC tail diff: {diff:?}"));
+    }
+    if !diff_new_heap_spans(&post, &post).is_empty() {
+        return Err("Unchanged heap spans should yield empty tail diff".to_string());
+    }
+
+    // 4. Direct WorldChunk structureStarts + blockEntities pointer walk on Pass 1
+    //    Place Player + ServerWorld in Region A (passed to chunks), and place
+    //    ServerChunkManager -> ThreadedAnvilChunkStorage -> chunkHolders Object[] -> ChunkHolder -> WorldChunk
+    //    -> structureStarts (Desert Temple) & blockEntities (Blaze Spawner) in Region B (ONLY readable via OOP walk!)
+    let base_a: usize = 0x2000_0000;
+    let base_b: usize = 0x2100_0000;
+    let mut buf_a = vec![0u8; 64 * 1024];
+    let mut buf_b = vec![0u8; 64 * 1024];
+    let mark: u64 = 1;
+    let mark_aged: u64 = 0x19;
+    let k_box: u32 = 0x2010_5550;
+    let k_player: u32 = 0x2010_5AA0;
+    let k_ab: u32 = 0x2010_5CC0;
+    let k_vec: u32 = 0x2010_6110;
+    let k_bp: u32 = 0x2012_4440;
+    let k_bb: u32 = 0x2012_6660;
+    let k_be: u32 = 0x2012_8880;
+    let k_logic: u32 = 0x2012_9990;
+    let k_arr: u32 = 0x2015_3330;
+    let k_tag: u32 = 0x2018_6660;
+    let k_str: u32 = 0x2018_7770;
+    let oop_a = |off: usize| -> u32 { ((base_a + off) >> 3) as u32 };
+    let oop_b = |off: usize| -> u32 { ((base_b + off) >> 3) as u32 };
+    let write_jstr = |b: &mut [u8], base_addr: usize, str_off: usize, arr_off: usize, text: &str| {
+        let raw = text.as_bytes();
+        write_u64(b, arr_off, mark_aged);
+        write_u32(b, arr_off + 8, k_arr);
+        write_i32(b, arr_off + 12, raw.len() as i32);
+        b[arr_off + 16..arr_off + 16 + raw.len()].copy_from_slice(raw);
+        write_u64(b, str_off, mark_aged);
+        write_u32(b, str_off + 8, k_str);
+        write_u32(b, str_off + 12, ((base_addr + arr_off) >> 3) as u32);
+    };
+
+    // Region A: Active Overworld PlayerEntity -> ServerWorld
+    let hw = PLAYER_BOX_WIDTH_F32 * 0.5;
+    let (px, py, pz) = (10.5_f64, 64.0_f64, 10.5_f64);
+    for &(off, m) in &[(0x0200usize, mark), (0x0280usize, mark_aged)] {
+        write_u64(&mut buf_a, off, m);
+        write_u32(&mut buf_a, off + 8, k_box);
+        for (i, &v) in [px - hw, py, pz - hw, px + hw, py + 1.8, pz + hw].iter().enumerate() {
+            write_f64(&mut buf_a, off + 16 + i * 8, v);
+        }
+    }
+    write_u64(&mut buf_a, 0x0300, mark);
+    write_u32(&mut buf_a, 0x0308, k_vec);
+    write_f64(&mut buf_a, 0x0310, px);
+    write_f64(&mut buf_a, 0x0318, py);
+    write_f64(&mut buf_a, 0x0320, pz);
+    write_u64(&mut buf_a, 0x0380, mark);
+    write_u32(&mut buf_a, 0x0388, k_ab);
+    buf_a[0x038C..0x0390].copy_from_slice(&0.05_f32.to_le_bytes());
+    buf_a[0x0390..0x0394].copy_from_slice(&0.1_f32.to_le_bytes());
+
+    write_jstr(&mut buf_a, base_a, 0x0440, 0x0400, "minecraft");
+    write_jstr(&mut buf_a, base_a, 0x04C0, 0x0480, "dimension");
+    write_jstr(&mut buf_a, base_a, 0x0540, 0x0500, "overworld");
+    write_u64(&mut buf_a, 0x0580, mark_aged);
+    write_u32(&mut buf_a, 0x0588, k_tag);
+    write_u32(&mut buf_a, 0x058C, oop_a(0x0440));
+    write_u32(&mut buf_a, 0x0590, oop_a(0x04C0));
+    write_u64(&mut buf_a, 0x05C0, mark_aged);
+    write_u32(&mut buf_a, 0x05C8, k_tag);
+    write_u32(&mut buf_a, 0x05CC, oop_a(0x0440));
+    write_u32(&mut buf_a, 0x05D0, oop_a(0x0540));
+    write_u64(&mut buf_a, 0x0600, mark_aged);
+    write_u32(&mut buf_a, 0x0608, k_tag);
+    write_u32(&mut buf_a, 0x060C, oop_a(0x0580));
+    write_u32(&mut buf_a, 0x0610, oop_a(0x05C0));
+    // ServerWorld (0x0680): registryKey -> 0x0600, chunkManager -> Region B 0x0100
+    write_u64(&mut buf_a, 0x0680, mark_aged);
+    write_u32(&mut buf_a, 0x0688, k_tag);
+    write_u32(&mut buf_a, 0x068C, oop_a(0x0600));
+    write_u32(&mut buf_a, 0x0690, oop_b(0x0100));
+    // PlayerEntity (0x0700)
+    write_u64(&mut buf_a, 0x0700, mark);
+    write_u32(&mut buf_a, 0x0708, k_player);
+    write_u32(&mut buf_a, 0x070C, oop_a(0x0200));
+    write_u32(&mut buf_a, 0x0710, oop_a(0x0300));
+    write_u32(&mut buf_a, 0x0714, oop_a(0x0380));
+    write_u32(&mut buf_a, 0x0718, oop_a(0x0680));
+
+    // Region B (NOT in chunks!): ServerChunkManager -> TACS -> chunkHolders Object[] -> ChunkHolder -> WorldChunk
+    write_u64(&mut buf_b, 0x0100, mark_aged); // ServerChunkManager
+    write_u32(&mut buf_b, 0x0108, k_tag);
+    write_u32(&mut buf_b, 0x010C, oop_b(0x0140));
+    write_u64(&mut buf_b, 0x0140, mark_aged); // ThreadedAnvilChunkStorage
+    write_u32(&mut buf_b, 0x0148, k_tag);
+    write_u32(&mut buf_b, 0x014C, oop_b(0x0180));
+    write_u64(&mut buf_b, 0x0180, mark_aged); // chunkHolders Object[4]
+    write_u32(&mut buf_b, 0x0188, k_arr);
+    write_i32(&mut buf_b, 0x018C, 4);
+    write_u32(&mut buf_b, 0x0190, oop_b(0x0200));
+    write_u64(&mut buf_b, 0x0200, mark_aged); // ChunkHolder
+    write_u32(&mut buf_b, 0x0208, k_tag);
+    write_u32(&mut buf_b, 0x020C, oop_b(0x0240));
+    // WorldChunk (0x0240): structureStarts -> 0x0300, blockEntities -> 0x0500
+    write_u64(&mut buf_b, 0x0240, mark_aged);
+    write_u32(&mut buf_b, 0x0248, k_tag);
+    write_u32(&mut buf_b, 0x024C, oop_b(0x0300));
+    write_u32(&mut buf_b, 0x0250, oop_b(0x0500));
+
+    // structureStarts -> StructureStart (0x0300): BlockBox (0x0340) + "desert_pyramid" String (0x03C0)
+    write_u64(&mut buf_b, 0x0300, mark_aged);
+    write_u32(&mut buf_b, 0x0308, k_tag);
+    write_u32(&mut buf_b, 0x030C, oop_b(0x0340));
+    write_u32(&mut buf_b, 0x0310, oop_b(0x03C0));
+    write_u64(&mut buf_b, 0x0340, mark_aged); // BlockBox [64, 60, 64]..[84, 80, 84]
+    write_u32(&mut buf_b, 0x0348, k_bb);
+    for (i, &v) in [64i32, 60, 64, 84, 80, 84].iter().enumerate() {
+        write_i32(&mut buf_b, 0x034C + i * 4, v);
+    }
+    write_jstr(&mut buf_b, base_b, 0x03C0, 0x0380, "desert_pyramid");
+
+    // blockEntities -> MobSpawnerBlockEntity (0x0500): BlockPos (0x0540) + MobSpawnerLogic (0x0580)
+    write_u64(&mut buf_b, 0x0500, mark_aged);
+    write_u32(&mut buf_b, 0x0508, k_be);
+    write_u32(&mut buf_b, 0x050C, oop_b(0x0540));
+    write_u32(&mut buf_b, 0x0510, oop_b(0x0580));
+    write_u64(&mut buf_b, 0x0540, mark_aged); // BlockPos (30, 42, 30)
+    write_u32(&mut buf_b, 0x0548, k_bp);
+    write_i32(&mut buf_b, 0x054C, 30);
+    write_i32(&mut buf_b, 0x0550, 42);
+    write_i32(&mut buf_b, 0x0554, 30);
+    write_u64(&mut buf_b, 0x0580, mark_aged); // MobSpawnerLogic (200, 800, 20) -> "minecraft:blaze"
+    write_u32(&mut buf_b, 0x0588, k_logic);
+    write_i32(&mut buf_b, 0x058C, 200);
+    write_i32(&mut buf_b, 0x0590, 20);
+    write_i32(&mut buf_b, 0x0594, 800);
+    write_u32(&mut buf_b, 0x0598, oop_b(0x0640));
+    write_jstr(&mut buf_b, base_b, 0x0640, 0x0600, "minecraft:blaze");
+
+    let spans = [(base_a, buf_a.len()), (base_b, buf_b.len())];
+    // Pass ONLY Region A in `active_chunks` so Region B can ONLY be found via direct WorldChunk pointer walk!
+    let (active_chunks, trimmed) = trim_zero_deadspace(base_a, &buf_a);
+    let reader = |addr: usize, size: usize| -> Option<Vec<u8>> {
+        if let Some(s) = addr.checked_sub(base_a) {
+            if s < buf_a.len() {
+                return Some(buf_a[s..(s + size).min(buf_a.len())].to_vec());
+            }
+        }
+        if let Some(s) = addr.checked_sub(base_b) {
+            if s < buf_b.len() {
+                return Some(buf_b[s..(s + size).min(buf_b.len())].to_vec());
+            }
+        }
+        None
+    };
+
+    let mut cache = JvmKlassCache {
+        pid: Some(88888),
+        ..Default::default()
+    };
+    let wc_snap = run_world_scan(
+        &active_chunks,
+        &reader,
+        &spans,
+        88888,
+        12,
+        192,
+        &mut cache,
+        trimmed,
+        None,
+        ScannerOptions::default(),
+    );
+
+    if !wc_snap
+        .structures
+        .iter()
+        .any(|s| s.structure_type == "Desert Temple" && s.center_x == 74 && s.center_z == 74)
+    {
+        return Err(format!(
+            "Direct WorldChunk structureStarts walk missed Desert Temple on Pass 1: {:?}",
+            wc_snap.structures
+        ));
+    }
+    if !wc_snap
+        .spawners
+        .iter()
+        .any(|s| s.mob_type == "Blaze" && s.x == 30 && s.y == 42 && s.z == 30)
+    {
+        return Err(format!(
+            "Direct WorldChunk blockEntities walk missed Blaze spawner on Pass 1: {:?}",
+            wc_snap.spawners
+        ));
+    }
+
+    Ok(())
+}
+
 fn run_self_test() -> i32 {
     if let Err(err) = verify_multimc_peb_resolution() {
         eprintln!("SELF-TEST FAILED (MultiMC/PEB): {err}");
@@ -1904,9 +2770,21 @@ fn run_self_test() -> i32 {
         eprintln!("SELF-TEST FAILED (KnowledgeCache/Guardrails): {err}");
         return 1;
     }
+    if let Err(err) = verify_hotkey_chunks_and_chest_toggle() {
+        eprintln!("SELF-TEST FAILED (Hotkey/Chunks/ChestToggle): {err}");
+        return 1;
+    }
+    if let Err(err) = verify_nether_dimension_and_single_scan_spawners() {
+        eprintln!("SELF-TEST FAILED (NetherDim/DualPathSpawners): {err}");
+        return 1;
+    }
+    if let Err(err) = verify_important_structures_and_worldchunk_walk() {
+        eprintln!("SELF-TEST FAILED (ImportantStructures/WorldChunkWalk): {err}");
+        return 1;
+    }
     match build_synthetic_heap_snapshot() {
         Ok((snap, _cache)) => {
-            print_headless_summary(&snap, true, ChestFilter::All);
+            print_headless_summary(&snap, true, ChestFilter::All, false);
             let ms = (snap.elapsed_sec * 1000.0).round() as u64;
             println!(
                 "\nSELF-TEST PASSED ({ms}ms)\n\
@@ -1916,7 +2794,8 @@ fn run_self_test() -> i32 {
                  - Correlated 20x20m Y=71 BlockBox with OOP-owned pit chest -> 'Desert Temple' & 'Unopened Chest (Desert Temple)'.\n\
                  - Verified MultiMC PEB CWD + -Djava.library.path natives parent options.txt resolution without --gameDir.\n\
                  - Verified Java 17/21 headers (tag 01/00, narrowKlass >= 0x80000000, heap_base 0x7_0000_0000) & SeedQueue render-distance isolation.\n\
-                 - Verified Bastion (Treasure) variant detection, JavaRandom deterministic chest loot, Barter & Endgame Quota (20/20/2/6/1), F3 Yaw/Pitch, Spawner timer, and WorldKnowledgeCache.",
+                 - Verified Bastion (Treasure) variant detection, JavaRandom deterministic chest loot, Barter & Endgame Quota (20/20/2/6/1), F3 Yaw/Pitch, Spawner timer, and WorldKnowledgeCache.\n\
+                 - Verified Global Hotkey rising-edge + rebind isolation, Euclidean chunk math, and Chest Loot OFF/ON toggle (default OFF).",
                 snap.trimmed_mb
             );
             0
@@ -1985,13 +2864,20 @@ fn main() {
     };
     let override_xz = cli.coords.as_ref().map(|v| (v[0], v[1]));
 
+    let initial_options = ScannerOptions::default();
+
     let code = if cli.self_test {
         run_self_test()
     } else if cli.once {
         let mut cache = JvmKlassCache::default();
-        match perform_live_scan(cli.pid, &mut cache, override_xz) {
+        match perform_live_scan(cli.pid, &mut cache, override_xz, initial_options) {
             Ok(snap) => {
-                print_headless_summary(&snap, render_only, initial_chest_filter);
+                print_headless_summary(
+                    &snap,
+                    render_only,
+                    initial_chest_filter,
+                    initial_options.show_chest_loot,
+                );
                 0
             }
             Err(err) => {
@@ -2031,9 +2917,9 @@ fn main() {
                     match run_gui(
                         cli.pid,
                         override_xz,
-                        cli.live,
                         render_only,
                         initial_chest_filter,
+                        initial_options,
                     ) {
                         GuiExit::Quit(c) => break c,
                         GuiExit::SwitchToCli => mode = LaunchMode::Cli,
@@ -2042,10 +2928,10 @@ fn main() {
                 LaunchMode::Cli => match run_cli(
                     cli.pid,
                     override_xz,
-                    cli.live,
                     render_only,
                     initial_chest_filter,
                     initial_view,
+                    initial_options,
                 ) {
                     CliExit::Quit(c) => break c,
                     CliExit::SwitchToGui => mode = LaunchMode::Gui,
@@ -2106,7 +2992,7 @@ mod tests {
         assert_eq!(snap.spawners.len(), 2);
         assert_eq!(snap.spawners[0].timer_str, "7.1s");
         assert_eq!(snap.structures.len(), 5);
-        assert_eq!(snap.chests.len(), 4);
+        assert_eq!(snap.chests.len(), 6);
         assert!(cache.heap_reservation.is_some());
         assert!(!cache.item_registry.is_empty());
     }
@@ -2179,7 +3065,12 @@ mod tests {
             toast_msg: None,
             is_scanning: false,
             scan_elapsed_secs: 0.0,
-            live_radar: true,
+            options: ScannerOptions {
+                show_chest_loot: true,
+                important_structures_only: true,
+                ..ScannerOptions::default()
+            },
+            last_trigger_label: Some("F6"),
             render_only: true,
             view_mode: ViewMode::All,
             chest_filter: ChestFilter::TargetItems,
@@ -2190,14 +3081,63 @@ mod tests {
         assert!(full_frame.contains("MCSR HEAP RADAR — 1.16.1 (CLI)"));
         assert!(full_frame.contains("OVERWORLD"));
         assert!(full_frame.contains("Nether: (13, -25)"));
+        assert!(full_frame.contains("HOTKEY: ON [F6]"));
+        assert!(full_frame.contains("SCAN CHESTS: ON"));
+        assert!(full_frame.contains("CHEST LOOT: ON"));
+        assert!(full_frame.contains("STRUCTS: IMPORTANT"));
         assert!(full_frame.contains("QUOTA COMPLETE"));
         assert!(full_frame.contains("2D ASCII RADAR"));
         assert!(full_frame.contains("MOB SPAWNERS (2)"));
-        assert!(full_frame.contains("STRUCTURES (5)"));
+        assert!(full_frame.contains("STRUCTURES (3 / 5)"));
         assert!(full_frame.contains("CHESTS & LOOT (4)"));
+        assert!(full_frame.contains("C: 6, -13 (8, 3)"));
         assert!(full_frame.contains("Blaze"));
         assert!(full_frame.contains("Silverfish"));
         assert!(full_frame.contains("Desert Temple"));
+        assert!(!full_frame.contains("Mineshaft"));
+
+        let all_structs_frame = render_cli_frame(&CliViewState {
+            snapshot: Some(&snap),
+            error_msg: None,
+            toast_msg: None,
+            is_scanning: false,
+            scan_elapsed_secs: 0.0,
+            options: ScannerOptions {
+                important_structures_only: false,
+                ..ScannerOptions::default()
+            },
+            last_trigger_label: None,
+            render_only: true,
+            view_mode: ViewMode::Structures,
+            chest_filter: ChestFilter::All,
+            cap_rows: true,
+            show_radar: false,
+            term_width: 110,
+        });
+        assert!(all_structs_frame.contains("STRUCTS: ALL"));
+        assert!(all_structs_frame.contains("STRUCTURES (5)"));
+        assert!(all_structs_frame.contains("Mineshaft"));
+
+        let no_chests_frame = render_cli_frame(&CliViewState {
+            snapshot: Some(&snap),
+            error_msg: None,
+            toast_msg: None,
+            is_scanning: false,
+            scan_elapsed_secs: 0.0,
+            options: ScannerOptions {
+                scan_chests: false,
+                ..ScannerOptions::default()
+            },
+            last_trigger_label: None,
+            render_only: true,
+            view_mode: ViewMode::All,
+            chest_filter: ChestFilter::All,
+            cap_rows: true,
+            show_radar: false,
+            term_width: 110,
+        });
+        assert!(no_chests_frame.contains("SCAN CHESTS: OFF"));
+        assert!(no_chests_frame.contains("CHESTS & LOOT (OFF)"));
 
         let spawner_only = render_cli_frame(&CliViewState {
             snapshot: Some(&snap),
@@ -2205,7 +3145,8 @@ mod tests {
             toast_msg: None,
             is_scanning: false,
             scan_elapsed_secs: 0.0,
-            live_radar: false,
+            options: ScannerOptions::default(),
+            last_trigger_label: None,
             render_only: true,
             view_mode: ViewMode::Spawners,
             chest_filter: ChestFilter::All,
@@ -2332,7 +3273,26 @@ mod tests {
             &mut cache,
             trimmed,
             None,
+            ScannerOptions::default(),
         );
         assert_eq!(snap.dimension, Dimension::TheNether);
+    }
+
+    #[test]
+    fn test_hotkey_chunks_and_chest_toggle() {
+        verify_hotkey_chunks_and_chest_toggle()
+            .expect("hotkey rising-edge, Euclidean chunk coords, and Chest Loot toggle should pass");
+    }
+
+    #[test]
+    fn test_nether_dimension_and_single_scan_spawners() {
+        verify_nether_dimension_and_single_scan_spawners()
+            .expect("active Nether DimensionType & Pass-1 Path A/B Blaze/Silverfish spawners should pass");
+    }
+
+    #[test]
+    fn test_important_structures_and_worldchunk_walk() {
+        verify_important_structures_and_worldchunk_walk()
+            .expect("Important Structures filter, G1GC tail diff, and Pass-1 WorldChunk walk should pass");
     }
 }
